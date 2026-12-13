@@ -91,8 +91,56 @@ const DETECTOR_HELP: Record<string, string> = {
   console: "console error", exception: "uncaught JavaScript exception", http: "a sub-resource failed to load",
 };
 
+/** A guard decision: reasons the patch is rejected, in words the model can act on. */
+const ROUTE_LINE = [
+  /\b(?:app|router|server|api|fastify|route|routes)\.(?:get|post|put|patch|delete|all|use|route)\s*\(\s*["'`]\//,
+  /\.pathname\s*(?:===?|!==?)\s*["'`]\//,
+  /\.pathname\.(?:match|startsWith|endsWith|includes)\(/,
+  /\burl\s*(?:===?)\s*["'`]\//,
+  /\bcase\s+["'`]\//,
+  /@(?:app|router|bp|blueprint)\.(?:route|get|post|put|delete)\(/,
+  /<Route\b[^>]*\bpath=/,
+  /\bpath:\s*["'`]\//,
+];
+const ROUTE_FILE = /(^|\/)(pages|routes|app|views)\/[^/]+\.(?:[jt]sx?|vue|svelte|html?|py|rb)$/;
+
+function lineCounts(text: string | undefined): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const l of (text ?? "").split("\n")) { const k = l.trim(); if (k) m.set(k, (m.get(k) ?? 0) + 1); }
+  return m;
+}
+/** Lines present in `next` but not in `orig` (multiset difference), and the reverse. */
+export function changedLines(orig: string | undefined, next: string | undefined): { added: string[]; removed: string[] } {
+  const a = lineCounts(orig), b = lineCounts(next);
+  const diff = (x: Map<string, number>, y: Map<string, number>) => { const out: string[] = []; for (const [l, n] of x) for (let i = 0; i < n - (y.get(l) ?? 0); i++) out.push(l); return out; };
+  return { added: diff(b, a), removed: diff(a, b) };
+}
+
+/**
+ * Root-cause guard. A fix must repair the code behind the bug; it must not add routes, pages or handlers
+ * just to make a detector go quiet, and a broken link has to be corrected where it is defined.
+ */
+export function guardEdits(bug: { finding: Pick<Finding, "kind" | "href"> }, orig: Files, next: Files, changed: string[]): string[] {
+  const reasons: string[] = [];
+  const addedRoutes: string[] = [];
+  const removedAll: string[] = [];
+  for (const f of changed) {
+    if (!orig.has(f) && ROUTE_FILE.test(f)) reasons.push(`new file "${f}" looks like a new page or route`);
+    const { added, removed } = changedLines(orig.get(f), next.get(f));
+    removedAll.push(...removed);
+    for (const l of added) if (ROUTE_LINE.some((re) => re.test(l))) addedRoutes.push(`${f}: ${l.slice(0, 120)}`);
+  }
+  if (addedRoutes.length) reasons.push(`the patch adds a route/handler (${addedRoutes.slice(0, 2).join(" | ")}). Fix the existing code instead of adding routes, pages or handlers to silence the detector`);
+  if (bug.finding.kind === "broken-link" && bug.finding.href) {
+    const href = bug.finding.href;
+    if (!removedAll.some((l) => l.includes(href))) reasons.push(`the broken link target "${href}" is still referenced unchanged. Correct the link's href where it is defined (for example fix a typo), do not make the old URL resolve`);
+  }
+  return reasons;
+}
+
 export const SYSTEM_PROMPT = `You fix bugs in web apps. You get the app's source files, one bug found by automated QA (ForkQA), the steps that reproduce it, and the Playwright test that fails because of it.
 Make the smallest correct change to the app's source so the bug is really fixed for users and the test passes. Never edit or weaken the test. Do not fix unrelated bugs or reformat code.
+Fix the root cause in the code that produces the bug. Never add a new route, page, endpoint or handler just to make a detector or test pass. For a broken link, change the link's href to the page it was meant to open (look for the intended existing route, such as a typo), do not create a page for the broken URL. For a server error, fix the handler that throws instead of catching and hiding the error.
 Reply with JSON only, in this exact shape:
 {"explanation": "<one or two sentences>", "edits": [{"file": "<path relative to the app root>", "search": "<exact text copied from the current file, unique in that file>", "replace": "<replacement text>"}]}
 "search" must match the original file byte for byte, including indentation, and appear exactly once; include a few surrounding lines if needed. To create a new file use "search": "". Keep edits few and small.`;
@@ -194,6 +242,8 @@ export async function fixAll(root: Disk, bugs: BugForFix[], o: FixOptions): Prom
         item.explanation = answer.explanation;
         const applied = applyEdits(sources, answer.edits);
         if (!applied.changed.length) throw new Error("the edits changed nothing");
+        const guard = guardEdits(bug, sources, applied.files, applied.changed);
+        if (guard.length) throw new Error("patch rejected before running: " + guard.join("; "));
         const v = await verify(applied.files, applied.changed, { ...job, skipBefore: false });
         item.branch = v.branch;
         if (v.res.error || !v.res.after) throw new Error("verification run failed: " + (v.res.error ?? "no result").slice(0, 400));
@@ -209,7 +259,7 @@ export async function fixAll(root: Disk, bugs: BugForFix[], o: FixOptions): Prom
         feedback = e instanceof Error ? e.message : String(e);
         item.notes.push(`attempt ${attempt}: ${feedback.slice(0, 200)}`);
       }
-      messages.push({ role: "user", content: `That fix did not work. It was applied to a fresh copy of the app and verified:\n- ${feedback}\nReturn a new complete set of edits against the ORIGINAL files shown above (your previous edits were discarded).` });
+      messages.push({ role: "user", content: `That fix was not accepted. It was either rejected by a root-cause check or applied to a fresh copy of the app and verified:\n- ${feedback}\nReturn a new complete set of edits against the ORIGINAL files shown above (your previous edits were discarded).` });
     }
     item.ms = Date.now() - tb;
     items.push(item);

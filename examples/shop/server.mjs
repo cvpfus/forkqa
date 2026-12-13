@@ -38,13 +38,24 @@ const css = `
   footer a{color:#14532d}
   .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:620px;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
   .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #e5e7eb}
+  .qty{display:inline-flex;align-items:center;gap:8px;margin-left:8px}.qty-btn{padding:2px 10px;font-weight:700}
   .review{border-left:3px solid #14532d;padding:4px 10px;margin:8px 0;background:#fff}
 `;
+
+// The quantity buttons on /cart are JS-only: no <form>, they call a fetch endpoint and reload.
+const SCRIPT = `<script>
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest(".qty-btn");
+  if (!b) return;
+  const r = await fetch("/api/cart/" + b.dataset.id + "/qty", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ delta: Number(b.dataset.delta) }) });
+  if (r.ok) location.reload();
+});
+</script>`;
 
 function layout(title, body) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Pinewood Shop</title><style>${css}</style></head>
 <body><header><a class="logo" href="/">Pinewood</a><a href="/">Shop</a><a href="/cart">Cart</a></header><main>${body}</main>
-<footer><a href="/about">About us</a><a href="/shiping">Shipping info</a></footer></body></html>`;
+<footer><a href="/about">About us</a><a href="/shiping">Shipping info</a></footer>${SCRIPT}</body></html>`;
 }
 
 function home() {
@@ -68,7 +79,7 @@ function product(id, error = "") {
 function cart() {
   const items = db.prepare("SELECT c.id, c.qty, p.name, p.price FROM cart_items c JOIN products p ON p.id=c.product_id ORDER BY c.id").all();
   const total = items.reduce((s, i) => s + i.qty * i.price, 0);
-  const rows = items.map((i) => `<div class="row"><span>${esc(i.name)} × ${i.qty}</span><span>${money(i.qty * i.price)}</span><form method="POST" action="/cart/delete/${i.id}"><button class="ghost">Remove</button></form></div>`).join("");
+  const rows = items.map((i) => `<div class="row"><span>${esc(i.name)} <span class="qty"><button type="button" class="qty-btn" aria-label="Decrease quantity of ${esc(i.name)}" data-id="${i.id}" data-delta="-1">−</button> ${i.qty} <button type="button" class="qty-btn" aria-label="Increase quantity of ${esc(i.name)}" data-id="${i.id}" data-delta="1">+</button></span></span><span>${money(i.qty * i.price)}</span><form method="POST" action="/cart/delete/${i.id}"><button class="ghost">Remove</button></form></div>`).join("");
   return layout("Cart", `<h1>Your cart</h1>${rows || "<p>Your cart is empty.</p>"}
   <div class="checkout-bar"><span>Total <strong>${money(total)}</strong></span><form method="POST" action="/checkout"><button>Checkout</button></form></div>`);
 }
@@ -86,6 +97,7 @@ http.createServer((req, res) => {
       let m;
       if (req.method === "GET" && url.pathname === "/") return send(res, 200, home());
       if (req.method === "GET" && url.pathname === "/about") return send(res, 200, layout("About", "<h1>About us</h1><p>Three friends, one tiny cabin, very warm socks.</p>"));
+      if (req.method === "GET" && url.pathname === "/shipping") return send(res, 200, layout("Shipping", "<h1>Shipping info</h1><p>Orders ship in 2–4 business days. Free shipping over $50.</p>"));
       if (req.method === "GET" && url.pathname === "/search") {
         const q = url.searchParams.get("q") || "";
         const hits = db.prepare("SELECT * FROM products WHERE name LIKE ?").all("%" + q + "%");
@@ -114,6 +126,19 @@ http.createServer((req, res) => {
         // BUG 2: re-reads the row it just deleted to build a flash message -> TypeError -> 500.
         const again = db.prepare("SELECT * FROM cart_items WHERE id=?").get(item.id);
         return redirect(res, "/cart?removed=" + again.product_id);
+      }
+      if (req.method === "POST" && (m = url.pathname.match(/^\/api\/cart\/(\d+)\/qty$/))) {
+        const item = db.prepare("SELECT * FROM cart_items WHERE id=?").get(+m[1]);
+        const next = item.qty + (JSON.parse(body || "{}").delta || 0);
+        if (next <= 0) {
+          db.prepare("DELETE FROM cart_items WHERE id=?").run(item.id);
+          // BUG 7: decrementing the last unit removes the row, then reads it back -> TypeError -> 500 (JS-only button).
+          const left = db.prepare("SELECT qty FROM cart_items WHERE id=?").get(item.id);
+          const out = JSON.stringify({ qty: left.qty });
+          res.writeHead(200, { "content-type": "application/json" }); return res.end(out);
+        }
+        db.prepare("UPDATE cart_items SET qty=? WHERE id=?").run(next, item.id);
+        res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: next }));
       }
       if (req.method === "POST" && url.pathname === "/checkout") {
         const items = db.prepare("SELECT c.qty, p.price FROM cart_items c JOIN products p ON p.id=c.product_id").all();

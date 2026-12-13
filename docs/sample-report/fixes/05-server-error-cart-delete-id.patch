@@ -1,8 +1,8 @@
 diff --git a/server.mjs b/server.mjs
-index c1e00cf..d8aafea 100644
+index e08abda..90893da 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -111,9 +111,7 @@ http.createServer((req, res) => {
+@@ -123,9 +123,7 @@ http.createServer((req, res) => {
        if (req.method === "POST" && (m = url.pathname.match(/^\/cart\/delete\/(\d+)$/))) {
          const item = db.prepare("SELECT * FROM cart_items WHERE id=?").get(+m[1]);
          db.prepare("DELETE FROM cart_items WHERE id=?").run(+m[1]);
@@ -11,5 +11,5 @@ index c1e00cf..d8aafea 100644
 -        return redirect(res, "/cart?removed=" + again.product_id);
 +        return redirect(res, "/cart?removed=" + (item ? item.product_id : ""));
        }
-       if (req.method === "POST" && url.pathname === "/checkout") {
-         const items = db.prepare("SELECT c.qty, p.price FROM cart_items c JOIN products p ON p.id=c.product_id").all();
+       if (req.method === "POST" && (m = url.pathname.match(/^\/api\/cart\/(\d+)\/qty$/))) {
+         const item = db.prepare("SELECT * FROM cart_items WHERE id=?").get(+m[1]);

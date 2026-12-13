@@ -1,4 +1,4 @@
-import type { AgentResult, Finding, FormAction, Step, TreeNode, Variant } from "./types.js";
+import type { AgentResult, Finding, FormAction, Mutation, Step, TreeNode, Variant } from "./types.js";
 import { branchDisk, runAgent, type Disk } from "./archil.js";
 
 export interface ExploreOptions {
@@ -45,6 +45,16 @@ export function stepsFor(form: FormAction, variant: Variant): Step[] {
 function variantsFor(form: FormAction): Variant[] {
   const fillable = form.fields.filter((f) => f.type !== "hidden" && f.tag !== "select" && !["checkbox", "radio", "file"].includes(f.type));
   return fillable.length ? RISKY_VARIANTS : ["click"];
+}
+
+/**
+ * A JS-only click that changed nothing (no non-GET request, no DOM change) leaves the app in the same
+ * state as its parent, so its children would only repeat the parent's actions. Everything else expands.
+ */
+export function shouldExpand(node: Pick<TreeNode, "steps">, mutation?: Mutation): boolean {
+  const last = node.steps[node.steps.length - 1];
+  const jsClick = last?.op === "click" && last.method === "CLICK";
+  return !jsClick || !mutation || mutation.any;
 }
 
 export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreResult> {
@@ -106,11 +116,11 @@ export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreRes
       node.diskId = disk.id;
       const r = await runAgent(disk, { mode: "action", nodeId: node.id, start: o.start, port: o.port, steps: node.steps, variant: node.variant, signature: node.signature, checkpoint: "cp-" + node.id, knownKeys: pathKnown(parent.id) });
       const res: AgentResult = r.result;
-      node.execMs = r.ms; node.appLog = res.appLog; node.resultPath = res.resultPath; node.dbDelta = res.dbDelta; node.checkpoint = res.checkpoint;
+      node.execMs = r.ms; node.appLog = res.appLog; node.mutation = res.mutation; node.resultPath = res.resultPath; node.dbDelta = res.dbDelta; node.checkpoint = res.checkpoint;
       addFindings(node, res.findings);
       if (res.error) { node.status = "error"; node.error = res.error.split("\n")[0]; }
       else node.status = node.newFindings ? "bug" : "clean";
-      if (!res.error && node.depth < o.maxDepth && res.checkpoint) plan(node, res.actions ?? []);
+      if (!res.error && node.depth < o.maxDepth && res.checkpoint && shouldExpand(node, res.mutation)) plan(node, res.actions ?? []);
     } catch (e) {
       node.status = "error"; node.error = String(e).slice(0, 300);
     }
