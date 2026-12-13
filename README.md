@@ -62,12 +62,35 @@ Options:
 | `--max-pages <n>` | `12` | pages to crawl |
 | `--out <dir>` | `forkqa-report` | output directory |
 | `--keep-disk` | off | keep the run disk and branches for inspection |
+| `--fix` | off | auto-fix each bug on its own branch and verify it (needs `XAI_API_KEY`) |
+| `--fix-model <id>` | `grok-4.7` | model used by `--fix` |
+| `--fix-base-url <url>` | `$FORKQA_LLM_BASE_URL` or `https://api.x.ai/v1` | any OpenAI-compatible endpoint |
 
 Output:
 
 - `forkqa-report/index.html`: one self-contained file with the state tree (click a node to filter), a timing breakdown, and every bug with its screenshot, repro steps and branch id.
 - `forkqa-report/tests/*.spec.ts`: one Playwright test per bug, plus `playwright.config.ts`. Run them with `cd forkqa-report/tests && npm i && BASE_URL=http://localhost:3000 npx playwright test`.
 - `forkqa-report/run.json`: the raw tree, timings and findings.
+
+## Auto-fix (`--fix`)
+
+```bash
+export XAI_API_KEY=xai-...
+node dist/cli.js examples/shop --fix
+```
+
+After the report, every bug gets its **own branch from the pristine checkpoint** of the app. Pristine means the crawled app plus the generated specs, not the branch where the bug happened. Five branches are fixed in parallel:
+
+1. On the host, Grok (`grok-4.7` by default) receives the app's source, the detector, the repro steps, the failing Playwright spec and the server log tail. It answers with JSON search/replace edits.
+2. The edits are applied to the branch's copy of the app. Inside the sandbox, ForkQA replays the bug, takes a **before** screenshot and runs all repro specs. It then restores the database, applies the edits, restarts the app, and replays again for the **after** screenshot, the detectors and every spec.
+3. A bug counts as fixed only if its own spec passes, the detector no longer reports it, and no spec that passed before now fails. Otherwise the failure output goes back to the model for one retry.
+4. Every successful fix is combined into `all-fixes.patch`, which is verified again on a fresh branch.
+
+Your local files are never touched. Results go to `forkqa-report/fixes/<bug>.patch`, `all-fixes.patch` and `fixes.json`, plus a **Fixes** section in the report with before/after screenshots and diffs.
+
+**Measured on the demo shop** (13 Dec 2026, grok-4.7): **6/6 fixed** in 7 attempts. One bug (empty quantity) needed the retry. The fix phase took 84 s, and the whole run, crawl and combined check included, took 152 s. `all-fixes.patch` applies with `git apply` to a clean `examples/shop`, and then all 6 generated specs pass locally.
+
+![Fixes section](docs/fixes.png)
 
 ## Detectors
 
@@ -131,6 +154,7 @@ await disk.delete();                                             // removes the 
 - Cookies and localStorage carry over between branches through a storage-state file on the disk. Anything kept in server memory instead of on disk is not forked.
 - Each run spends about 30 s installing Chromium on a fresh disk.
 - An optional LLM vision judge is planned but not implemented.
+- Auto-fix sends the app's text sources to the LLM provider (up to 200 KB) and only edits those files. Fixes satisfy the generated specs, which can be narrower than the real intent. The demo's broken-link fix added a `/shiping` route instead of correcting the link, for example.
 
 ## License
 

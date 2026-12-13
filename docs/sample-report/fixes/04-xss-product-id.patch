@@ -1,0 +1,13 @@
+diff --git a/server.mjs b/server.mjs
+index c1e00cf..24a6d90 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -60,7 +60,7 @@ function product(id, error = "") {
+   const reviews = db.prepare("SELECT * FROM reviews WHERE product_id=? ORDER BY id").all(id);
+   return layout(p.name, `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><h1>${esc(p.name)}</h1><p>${esc(p.blurb)}</p><p class="price">${money(p.price)}</p>
+   <form method="POST" action="/cart/add/${p.id}"><label for="qty">Quantity</label><input id="qty" type="number" name="qty" value="1"> <button>Add to cart</button></form></div>
+-  <h2>Reviews</h2>${reviews.map((r) => `<div class="review"><strong>${r.name}</strong>: ${esc(r.body)}</div>`).join("")}
++  <h2>Reviews</h2>${reviews.map((r) => `<div class="review"><strong>${esc(r.name)}</strong>: ${esc(r.body)}</div>`).join("")}
+   ${error ? `<p role="alert" style="color:#7f1d1d">${esc(error)}</p>` : ""}
+   <form method="POST" action="/product/${p.id}/review" class="card"><label for="name">Your name</label><input id="name" name="name"><label for="body">Review</label><textarea id="body" name="body"></textarea><p><button>Post review</button></p></form>`);
+ }

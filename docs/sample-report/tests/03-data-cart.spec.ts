@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-// Found by ForkQA on branch n3-mxln7t5l. Run against a fresh copy of the app (BASE_URL, default http://localhost:3000).
+// Found by ForkQA on branch n3-mxlp6urw. Run against a fresh copy of the app (BASE_URL, default http://localhost:3000).
 test("Empty \"Add to cart\" submission was saved", async ({ page }) => {
   await page.goto("/product/1");
   await page.locator("form[action^=\"/cart/add/\"] >> [name=\"qty\"]").first().fill("");
