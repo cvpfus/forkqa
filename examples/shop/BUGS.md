@@ -1,6 +1,6 @@
 # Planted bugs (ground truth for recall)
 
-The demo shop has exactly 6 planted bugs. ForkQA should find each one without seeing this list.
+The demo shop has exactly 7 planted bugs. ForkQA should find each one without seeing this list.
 
 | # | Bug | Where | Detector that should catch it |
 |---|-----|-------|-------------------------------|
@@ -10,5 +10,8 @@ The demo shop has exactly 6 planted bugs. ForkQA should find each one without se
 | 4 | The review author name is rendered without escaping (stored XSS) | `/product/:id` review form | XSS probe rendered as live HTML |
 | 5 | The footer link "Shipping info" points to `/shiping` (typo) and 404s | every page footer | Broken link |
 | 6 | An empty quantity is accepted and stored as a 0-quantity cart line | `POST /cart/add/:id` | Data integrity: an empty submit persisted a row |
+| 7 | The "−" quantity button on a cart row (a JS-only `<button>`, no form) calls `POST /api/cart/:id/qty`; decrementing the last unit deletes the row and then reads it back, which crashes with a 500 | `/cart`, needs an item in the cart; the click is a `fetch`, not a form submit | HTTP 5xx after a non-form click (needs the JS-action branching) |
 
 Bug 2 is only reachable after another destructive action (add to cart). ForkQA reaches it by branching the disk after "add to cart" and removing the item inside that branch.
+
+Bug 7 is the JS-only case: there is no `<form>`, so only the non-form action branching (buttons, `[onclick]`, `role=button`) reaches it. ForkQA branches after "Add to cart", then clicks "−" in that branch.
