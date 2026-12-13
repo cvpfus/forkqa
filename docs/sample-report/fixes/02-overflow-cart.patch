@@ -1,0 +1,13 @@
+diff --git a/server.mjs b/server.mjs
+index e08abda..6c51641 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -36,7 +36,7 @@ const css = `
+   label{display:block;font-weight:600;margin:8px 0 4px}
+   footer{max-width:880px;margin:20px auto;padding:20px;color:#374151;display:flex;gap:16px}
+   footer a{color:#14532d}
+-  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:620px;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
++  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:100%;max-width:100%;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
+   .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #e5e7eb}
+   .qty{display:inline-flex;align-items:center;gap:8px;margin-left:8px}.qty-btn{padding:2px 10px;font-weight:700}
+   .review{border-left:3px solid #14532d;padding:4px 10px;margin:8px 0;background:#fff}

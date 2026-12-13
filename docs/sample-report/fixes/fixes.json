@@ -1,0 +1,128 @@
+[
+  {
+    "bugNumber": 1,
+    "testFile": "01-a11y-label-home.spec.ts",
+    "title": "Accessibility: Form elements must have labels",
+    "kind": "a11y",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "The home-page search field had no accessible name, so axe failed the label rule. Associate a visible label with that input.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..97ff07d 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -61,7 +61,7 @@ function layout(title, body) {\n function home() {\n   const products = db.prepare(\"SELECT * FROM products\").all();\n   return layout(\"Shop\", `<h1>Winter essentials</h1>\n-  <form method=\"GET\" action=\"/search\" style=\"margin-bottom:16px\"><input type=\"search\" name=\"q\"> <button>Search</button></form>\n+  <form method=\"GET\" action=\"/search\" style=\"margin-bottom:16px\"><label for=\"q\">Search</label><input id=\"q\" type=\"search\" name=\"q\"> <button>Search</button></form>\n   <div class=\"grid\">${products.map((p) => `<div class=\"card\"><div class=\"emoji\" aria-hidden=\"true\" style=\"background:${p.emoji}\">${esc(p.name[0])}</div><a href=\"/product/${p.id}\">${esc(p.name)}</a><p class=\"price\">${money(p.price)}</p></div>`).join(\"\")}</div>`);\n }\n \n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 31695,
+    "branch": "fix4-mxlwnht5",
+    "patchFile": "01-a11y-label-home.patch"
+  },
+  {
+    "bugNumber": 2,
+    "testFile": "02-overflow-cart.spec.ts",
+    "title": "Mobile: \"Checkout\" is pushed off-screen at 375px",
+    "kind": "overflow",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "The checkout bar used a fixed 620px width, so it overflowed a 375px phone viewport and pushed Checkout off-screen. It now uses full available width so the bar stays inside the viewport.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..6c51641 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -36,7 +36,7 @@ const css = `\n   label{display:block;font-weight:600;margin:8px 0 4px}\n   footer{max-width:880px;margin:20px auto;padding:20px;color:#374151;display:flex;gap:16px}\n   footer a{color:#14532d}\n-  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:620px;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}\n+  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:100%;max-width:100%;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}\n   .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #e5e7eb}\n   .qty{display:inline-flex;align-items:center;gap:8px;margin-left:8px}.qty-btn{padding:2px 10px;font-weight:700}\n   .review{border-left:3px solid #14532d;padding:4px 10px;margin:8px 0;background:#fff}\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 26693,
+    "branch": "fix2-mxlwnht5",
+    "patchFile": "02-overflow-cart.patch"
+  },
+  {
+    "bugNumber": 3,
+    "testFile": "03-data-cart.spec.ts",
+    "title": "Empty \"Add to cart\" submission was saved",
+    "kind": "data",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "Empty add-to-cart submissions were stored as qty 0 and redirected to the cart. Reject a missing or non-positive quantity and send the shopper back to the product page without writing a row.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..bf1f50c 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -115,8 +115,12 @@ http.createServer((req, res) => {\n         return redirect(res, \"/product/\" + m[1]);\n       }\n       if (req.method === \"POST\" && (m = url.pathname.match(/^\\/cart\\/add\\/(\\d+)$/))) {\n-        // BUG 6: quantity is never validated, so an empty quantity is stored as a 0-quantity line.\n-        db.prepare(\"INSERT INTO cart_items(product_id,qty) VALUES (?,?)\").run(+m[1], Number(form.get(\"qty\")));\n+        const raw = form.get(\"qty\");\n+        const qty = Number(raw);\n+        if (raw == null || String(raw).trim() === \"\" || !Number.isFinite(qty) || qty < 1) {\n+          return redirect(res, \"/product/\" + m[1]);\n+        }\n+        db.prepare(\"INSERT INTO cart_items(product_id,qty) VALUES (?,?)\").run(+m[1], qty);\n         return redirect(res, \"/cart\");\n       }\n       if (req.method === \"GET\" && url.pathname === \"/cart\") return send(res, 200, cart());\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 39647,
+    "branch": "fix5-mxlwnht5",
+    "patchFile": "03-data-cart.patch"
+  },
+  {
+    "bugNumber": 4,
+    "testFile": "04-xss-product-id.spec.ts",
+    "title": "User input rendered as live HTML (XSS)",
+    "kind": "xss",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "Reviewer names were inserted into the product page as raw HTML, so a stored review name rendered as a live element. Escape the name the same way the review body is escaped.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..03a0fc4 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -71,7 +71,7 @@ function product(id, error = \"\") {\n   const reviews = db.prepare(\"SELECT * FROM reviews WHERE product_id=? ORDER BY id\").all(id);\n   return layout(p.name, `<div class=\"card\"><div class=\"emoji\" aria-hidden=\"true\" style=\"background:${p.emoji}\">${esc(p.name[0])}</div><h1>${esc(p.name)}</h1><p>${esc(p.blurb)}</p><p class=\"price\">${money(p.price)}</p>\n   <form method=\"POST\" action=\"/cart/add/${p.id}\"><label for=\"qty\">Quantity</label><input id=\"qty\" type=\"number\" name=\"qty\" value=\"1\"> <button>Add to cart</button></form></div>\n-  <h2>Reviews</h2>${reviews.map((r) => `<div class=\"review\"><strong>${r.name}</strong>: ${esc(r.body)}</div>`).join(\"\")}\n+  <h2>Reviews</h2>${reviews.map((r) => `<div class=\"review\"><strong>${esc(r.name)}</strong>: ${esc(r.body)}</div>`).join(\"\")}\n   ${error ? `<p role=\"alert\" style=\"color:#7f1d1d\">${esc(error)}</p>` : \"\"}\n   <form method=\"POST\" action=\"/product/${p.id}/review\" class=\"card\"><label for=\"name\">Your name</label><input id=\"name\" name=\"name\"><label for=\"body\">Review</label><textarea id=\"body\" name=\"body\"></textarea><p><button>Post review</button></p></form>`);\n }\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 23839,
+    "branch": "fix1-mxlwnht5",
+    "patchFile": "04-xss-product-id.patch"
+  },
+  {
+    "bugNumber": 5,
+    "testFile": "05-server-error-cart-delete-id.spec.ts",
+    "title": "Server error 500 after clicking \"Remove\"",
+    "kind": "server-error",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "Remove was deleting the cart row and then reading it back to build the redirect, which threw because the row was already gone. Use the product id captured before the delete.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..90893da 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -123,9 +123,7 @@ http.createServer((req, res) => {\n       if (req.method === \"POST\" && (m = url.pathname.match(/^\\/cart\\/delete\\/(\\d+)$/))) {\n         const item = db.prepare(\"SELECT * FROM cart_items WHERE id=?\").get(+m[1]);\n         db.prepare(\"DELETE FROM cart_items WHERE id=?\").run(+m[1]);\n-        // BUG 2: re-reads the row it just deleted to build a flash message -> TypeError -> 500.\n-        const again = db.prepare(\"SELECT * FROM cart_items WHERE id=?\").get(item.id);\n-        return redirect(res, \"/cart?removed=\" + again.product_id);\n+        return redirect(res, \"/cart?removed=\" + (item ? item.product_id : \"\"));\n       }\n       if (req.method === \"POST\" && (m = url.pathname.match(/^\\/api\\/cart\\/(\\d+)\\/qty$/))) {\n         const item = db.prepare(\"SELECT * FROM cart_items WHERE id=?\").get(+m[1]);\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 30115,
+    "branch": "fix3-mxlwnht5",
+    "patchFile": "05-server-error-cart-delete-id.patch"
+  },
+  {
+    "bugNumber": 6,
+    "testFile": "06-server-error-api-cart-id-qty.spec.ts",
+    "title": "Server error 500 after clicking \"Decrease quantity of Cocoa Mug\"",
+    "kind": "server-error",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "Decreasing the last unit deleted the cart row and then read it back, so left was undefined and the handler threw. Return qty 0 after the delete instead of querying the removed row.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..fcde1cb 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -132,10 +132,7 @@ http.createServer((req, res) => {\n         const next = item.qty + (JSON.parse(body || \"{}\").delta || 0);\n         if (next <= 0) {\n           db.prepare(\"DELETE FROM cart_items WHERE id=?\").run(item.id);\n-          // BUG 7: decrementing the last unit removes the row, then reads it back -> TypeError -> 500 (JS-only button).\n-          const left = db.prepare(\"SELECT qty FROM cart_items WHERE id=?\").get(item.id);\n-          const out = JSON.stringify({ qty: left.qty });\n-          res.writeHead(200, { \"content-type\": \"application/json\" }); return res.end(out);\n+          res.writeHead(200, { \"content-type\": \"application/json\" }); return res.end(JSON.stringify({ qty: 0 }));\n         }\n         db.prepare(\"UPDATE cart_items SET qty=? WHERE id=?\").run(next, item.id);\n         res.writeHead(200, { \"content-type\": \"application/json\" }); return res.end(JSON.stringify({ qty: next }));\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 29960,
+    "branch": "fix7-mxlwnht5",
+    "patchFile": "06-server-error-api-cart-id-qty.patch"
+  },
+  {
+    "bugNumber": 7,
+    "testFile": "07-broken-link-shiping.spec.ts",
+    "title": "Broken link: \"Shipping info\" → /shiping (404)",
+    "kind": "broken-link",
+    "status": "fixed",
+    "attempts": 1,
+    "explanation": "The footer link \"Shipping info\" pointed at the misspelled path /shiping, which has no route. It now points at the existing /shipping page.",
+    "patch": "diff --git a/server.mjs b/server.mjs\nindex e08abda..204aa5d 100644\n--- a/server.mjs\n+++ b/server.mjs\n@@ -55,7 +55,7 @@ document.addEventListener(\"click\", async (e) => {\n function layout(title, body) {\n   return `<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${esc(title)} · Pinewood Shop</title><style>${css}</style></head>\n <body><header><a class=\"logo\" href=\"/\">Pinewood</a><a href=\"/\">Shop</a><a href=\"/cart\">Cart</a></header><main>${body}</main>\n-<footer><a href=\"/about\">About us</a><a href=\"/shiping\">Shipping info</a></footer>${SCRIPT}</body></html>`;\n+<footer><a href=\"/about\">About us</a><a href=\"/shipping\">Shipping info</a></footer>${SCRIPT}</body></html>`;\n }\n \n function home() {\n",
+    "alsoFixed": [],
+    "broke": [],
+    "notes": [
+      "attempt 1: repro test passes and the detector is clean"
+    ],
+    "ms": 25360,
+    "branch": "fix6-mxlwnht5",
+    "patchFile": "07-broken-link-shiping.patch"
+  }
+]

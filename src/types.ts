@@ -21,11 +21,16 @@ export interface Finding {
   rule?: string;
   target?: string;
   href?: string;
+  linkText?: string;
   method?: string;
   reqPath?: string;
 }
 
+export interface Mutation { network: string[]; dom: boolean; any: boolean }
+
 export interface FormAction {
+  /** true for a click target outside a form submit (button, [onclick], role=button) */
+  js?: boolean;
   signature: string;
   pagePath: string;
   formSel: string;
@@ -44,6 +49,7 @@ export interface AgentResult {
   pages?: { path: string; status: number }[];
   resultPath?: string;
   dbDelta?: Record<string, number>;
+  mutation?: Mutation;
   checkpoint?: string;
   checkpointError?: string;
   error?: string;
@@ -63,9 +69,38 @@ export interface TreeNode {
   checkpoint?: string;
   status: "pending" | "running" | "clean" | "bug" | "error";
   newFindings: number;
+  mutation?: Mutation;
   execMs?: number;
   branchMs?: number;
   resultPath?: string;
   dbDelta?: Record<string, number>;
   error?: string;
+  appLog?: string;
+}
+
+export interface FixItem {
+  bugNumber: number;
+  testFile: string;
+  title: string;
+  kind: string;
+  status: "fixed" | "failed";
+  attempts: number;
+  explanation: string;
+  patch: string;
+  patchFile?: string;
+  beforeShot: string | null;
+  afterShot: string | null;
+  alsoFixed: string[];
+  broke: string[];
+  notes: string[];
+  ms: number;
+  branch: string;
+}
+
+export interface FixSummary {
+  model: string;
+  wallMs: number;
+  items: FixItem[];
+  combinedPatch: boolean;
+  combined?: { included: number[]; skipped: { bugNumber: number; reason: string }[]; specsPassed: number; specsTotal: number; failures: string[]; branch: string };
 }

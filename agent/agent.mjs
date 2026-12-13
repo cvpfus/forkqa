@@ -2,6 +2,7 @@
 // branches) mounted at /mnt/archil. One invocation explores one node of the state tree:
 //   mode "root":   crawl the app, run detectors on every page, list risky actions.
 //   mode "action": replay one risky action on this branch's private copy of the app + DB.
+//   mode "verify": replay a bug and run the repro specs before and after applying a candidate fix.
 // Either way it ends by stopping the app and checkpointing the disk so children can branch.
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
@@ -40,11 +41,12 @@ async function shot(page, label) {
   const file = `${OUT}/${++shotN}-${label.replace(/[^a-z0-9-]/gi, "_").slice(0, 40)}.jpg`;
   try { await page.screenshot({ path: file, type: "jpeg", quality: 72 }); return path.relative(ROOT, file); } catch { return null; }
 }
+const noShots = job.mode === "verify"; // verify only needs the keys, not evidence
 async function report(f, page, highlight) {
   if (seen.has(f.key)) return;
   seen.add(f.key);
   let shotPath = f.shot ?? null;
-  if (page && !f.shot) {
+  if (page && !f.shot && !noShots) {
     if (highlight) await page.evaluate(([sel, href]) => {
       const el = href ? [...document.querySelectorAll("a[href]")].find((a) => a.href === href) : document.querySelector(sel);
       if (el) { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "2px"; el.scrollIntoView({ block: "center" }); window.scrollTo(0, window.scrollY); }
@@ -56,12 +58,15 @@ async function report(f, page, highlight) {
 }
 
 // ---------- app process ----------
-const app = spawn("bash", ["-c", job.start], { cwd: APP, env: { ...process.env, PORT: String(job.port) }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-let appLog = "";
-app.stdout.on("data", (d) => (appLog += d));
-app.stderr.on("data", (d) => (appLog += d));
-let appExited = false;
-app.on("exit", () => (appExited = true));
+let app = null, appLog = "", appExited = true;
+function startApp() {
+  appExited = false;
+  app = spawn("bash", ["-c", job.start], { cwd: APP, env: { ...process.env, PORT: String(job.port) }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  app.stdout.on("data", (d) => (appLog += d));
+  app.stderr.on("data", (d) => (appLog += d));
+  app.on("exit", () => (appExited = true));
+}
+startApp();
 async function waitForApp() {
   for (let i = 0; i < 150; i++) {
     if (appExited) throw new Error("app exited: " + appLog.slice(-800));
@@ -199,6 +204,44 @@ async function listForms(page) {
   });
 }
 
+// ---------- JS-only actions (buttons / [onclick] / role=button outside a form submit) ----------
+// Heuristic: every visible, enabled click target that is not a real link and not a form submit control
+// is a candidate. We cannot know without clicking whether it mutates state, and clicking on the shared
+// disk would pollute it, so each candidate gets its own branch. The click itself then measures the effect
+// (non-GET request or DOM change); only branches that changed something are explored further.
+const RISKY_LABEL = /delete|remove|destroy|clear|checkout|buy|pay|order|cancel|reset|decrease|increase|minus|plus|add|save|submit|confirm|like|vote|subscribe|empty|archive|[−+]/i;
+const UI_ONLY_LABEL = /^(close|dismiss|menu|toggle|expand|collapse|show|hide|open|more|skip|back|next|prev|previous|search)\b/i;
+async function listJsActions(page) {
+  const pagePath = new URL(page.url()).pathname + new URL(page.url()).search;
+  const found = await page.evaluate(() => {
+    const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+    const out = [];
+    for (const el of document.querySelectorAll("button, [role=button], [onclick], input[type=button]")) {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+      const href = el.getAttribute("href");
+      if (tag === "a" && href && !href.startsWith("#") && !/^javascript:/i.test(href)) continue; // real navigation
+      if (el.closest("form") && ((tag === "button" && type !== "button") || (tag === "input" && type !== "button"))) continue; // form submit
+      if (el.hasAttribute("aria-expanded") || el.hasAttribute("aria-haspopup") || el.getAttribute("role") === "tab") continue; // pure UI toggles
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const label = clean(el.getAttribute("aria-label") || el.textContent || el.value || el.title) || (tag + (el.id ? "#" + el.id : ""));
+      const q = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const selector = el.id ? "#" + CSS.escape(el.id)
+        : el.getAttribute("aria-label") ? tag + '[aria-label="' + q(el.getAttribute("aria-label")) + '"]'
+        : tag + ':text-is("' + q(label) + '")';
+      out.push({ label, selector, tag });
+    }
+    return out;
+  });
+  return found.filter((f) => !UI_ONLY_LABEL.test(f.label) || RISKY_LABEL.test(f.label)).map((f) => ({
+    index: -1, actionAttr: null, action: pagePath, method: "CLICK", label: f.label, fields: [], pagePath,
+    formSel: "", submitSel: f.selector, risky: true, js: true, labelRisky: RISKY_LABEL.test(f.label),
+    signature: `CLICK "${f.label}" @${pagePath.split("?")[0].replace(/\/\d+(?=\/|$)/g, "/:id")}`,
+  }));
+}
+
 function valueFor(field, variant) {
   if (variant === "empty") return "";
   const t = field.type;
@@ -207,6 +250,72 @@ function valueFor(field, variant) {
   if (variant === "xss" && !["email", "number", "range", "tel", "url", "date"].includes(t)) return XSS;
   return valid;
 }
+// ---------- verify (auto-fix) ----------
+const stripAnsi = (s) => String(s ?? "").replace(/\u001b\[[0-9;]*m/g, "");
+async function replay(page, steps) {
+  for (const s of steps) {
+    if (s.op === "goto") await page.goto(BASE + s.path, { waitUntil: "load" });
+    else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
+    else if (s.op === "click") { await page.locator(s.selector).first().click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(s.method === "CLICK" ? 600 : 150); await page.waitForLoadState("load").catch(() => {}); }
+  }
+}
+function parsePlaywrightJson(j) {
+  const out = {};
+  const walk = (suite, file) => {
+    for (const sp of suite.specs || []) {
+      const r = sp.tests?.[0]?.results?.at(-1);
+      out[path.basename(sp.file || file || "")] = { ok: !!sp.ok, status: r?.status ?? "unknown", error: stripAnsi(r?.error?.message || "").slice(0, 700) };
+    }
+    for (const c of suite.suites || []) walk(c, suite.file || file);
+  };
+  for (const s of j.suites || []) walk(s, s.file);
+  return out;
+}
+function runSpecs(label) {
+  const out = `/tmp/pw-${label}.json`;
+  let stderr = "";
+  try {
+    execSync(`cd ${ROOT}/pw && npx playwright test -c specs/playwright.config.ts --reporter=json`, { env: { ...process.env, BASE_URL: BASE, PLAYWRIGHT_JSON_OUTPUT_NAME: out, CI: "1" }, stdio: "pipe", timeout: 150000 });
+  } catch (e) { stderr = String(e.stderr || ""); }
+  try { return parsePlaywrightJson(JSON.parse(fs.readFileSync(out, "utf8"))); }
+  catch { return { _runner: { ok: false, status: "error", error: stripAnsi(stderr).slice(-700) } }; }
+}
+async function phase(label) {
+  const c = await browser.newContext({ viewport: job.mobile ? MOBILE : DESKTOP });
+  ctx = c; linkStatus.clear(); seen.clear(); pending5xx.length = 0;
+  const p = await c.newPage();
+  p.on("dialog", (d) => d.accept().catch(() => {}));
+  watch(p);
+  const from = findings.length;
+  let replayError = null;
+  try { await replay(p, job.steps); } catch (e) { replayError = String(e).split("\n")[0].slice(0, 300); }
+  if (job.mobile) { await p.setViewportSize(MOBILE); await sleep(120); }
+  await p.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  const shotPath = await shot(p, label);
+  try { await analyze(p); } catch {}
+  const keys = findings.slice(from).map((f) => f.key);
+  findings.length = from;
+  await c.close();
+  const specs = runSpecs(label);
+  return { shot: shotPath, keys, specs, replayError, url: p.url() };
+}
+async function runVerify() {
+  const bak = "/tmp/forkqa-dbbak";
+  fs.mkdirSync(bak, { recursive: true });
+  const dbs = findDbs(APP);
+  dbs.forEach((f, i) => fs.copyFileSync(f, `${bak}/${i}`));
+  if (!job.skipBefore) result.before = await phase("before");
+  lap("before");
+  await stopApp();
+  dbs.forEach((f, i) => { fs.copyFileSync(`${bak}/${i}`, f); for (const x of ["-journal", "-wal", "-shm"]) fs.rmSync(f + x, { force: true }); });
+  execSync(`cp -a ${FQ}/fix/files/. ${APP}/`);
+  appLog = "";
+  startApp();
+  await waitForApp();
+  result.after = await phase("after");
+  lap("after");
+}
+
 // ---------- main ----------
 const result = { nodeId: job.nodeId, mode: job.mode, findings, timings };
 let browser;
@@ -216,7 +325,14 @@ try {
   ctx = await browser.newContext({ viewport: DESKTOP, storageState: fs.existsSync(STATE) ? STATE : undefined });
   const page = await ctx.newPage();
   watch(page);
-  if (job.mode === "root") {
+  page.on("dialog", (d) => d.accept().catch(() => {}));
+  const mutations = [];
+  page.on("request", (r) => { if (!["GET", "HEAD", "OPTIONS"].includes(r.method())) mutations.push(`${r.method()} ${norm(r.url())}`); });
+  const domSig = () => page.evaluate(() => (document.body ? document.body.innerHTML.length + ":" + document.body.innerText.length : "")).catch(() => "");
+  let domBefore = null, domAfter = null, lastClickJs = false;
+  if (job.mode === "verify") {
+    await runVerify();
+  } else if (job.mode === "root") {
     const queue = [BASE + "/"], visited = new Set(), actions = new Map(), pages = [];
     while (queue.length && pages.length < (job.maxPages || 12)) {
       const u = queue.shift();
@@ -230,6 +346,7 @@ try {
         if (f.risky) { if (!actions.has(f.signature)) actions.set(f.signature, f); }
         else { const q = new URLSearchParams(); for (const fl of f.fields) q.set(fl.name, fl.type === "hidden" ? fl.value : valueFor(fl, "valid")); queue.push(BASE + f.action + "?" + q); }
       }
+      for (const j of await listJsActions(page)) if (!actions.has(j.signature)) actions.set(j.signature, j);
     }
     result.pages = pages;
     result.actions = [...actions.values()];
@@ -246,7 +363,9 @@ try {
         await target.evaluate((el) => { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "3px"; }).catch(() => {});
         preClickShot = await shot(page, "before-click");
         await target.evaluate((el) => { el.style.outline = ""; }).catch(() => {});
-        await target.click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(150); }
+        lastClickJs = s.method === "CLICK"; mutations.length = 0; domBefore = await domSig();
+        await target.click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(lastClickJs ? 600 : 150);
+        await page.waitForLoadState("load").catch(() => {}); domAfter = await domSig(); }
     }
     lap("acted");
     const after = dbCounts();
@@ -256,8 +375,12 @@ try {
       await report({ kind: "data", severity: "high", title: `Empty "${inActionLabel}" submission was saved`, detail: `Submitting the form with every field empty still wrote to the database: ${grew.map((k) => `${k} +${after[k] - (before[k] ?? 0)} row`).join(", ")}. New row: ${JSON.stringify(lastRow(grew[0]))}`, key: `data|empty|${job.signature}`, table: grew[0] }, page);
     await analyze(page);
     result.resultPath = new URL(page.url()).pathname;
+    if (lastClickJs) {
+      const net = [...new Set(mutations)];
+      result.mutation = { network: net, dom: domBefore !== domAfter, any: net.length > 0 || domBefore !== domAfter };
+    }
     // A page rendered straight from a POST (no redirect) can't be reopened with GET, so don't plan children from it.
-    result.actions = lastDoc.method === "GET" ? (await listForms(page)).filter((f) => f.risky) : [];
+    result.actions = lastDoc.method === "GET" ? [...(await listForms(page)).filter((f) => f.risky), ...(await listJsActions(page))] : [];
     inActionLabel = null;
   }
   await ctx.storageState({ path: STATE }).catch(() => {});
@@ -267,8 +390,8 @@ try {
 }
 try { await browser?.close(); } catch {}
 await stopApp();
-result.appLog = appLog.slice(-600);
-try {
+result.appLog = appLog.slice(-1500);
+if (job.checkpoint) try {
   execSync("sync");
   execSync(`archil checkpoints create ${ROOT} ${job.checkpoint}`, { stdio: "pipe" });
   result.checkpoint = job.checkpoint;

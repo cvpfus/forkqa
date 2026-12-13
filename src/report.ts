@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Finding, Step, TreeNode } from "./types.js";
+import type { Finding, FixSummary, Step, TreeNode } from "./types.js";
 
 export interface ReportInput {
   appName: string;
@@ -15,6 +15,7 @@ export interface ReportInput {
   medianBranchMs: number;
   pages: { path: string; status: number }[];
   nodes: TreeNode[];
+  fixes?: FixSummary;
   bugs: { finding: Finding; steps: Step[]; branch: string; testFile: string; shotDataUrl: string | null; nodes: string[] }[];
 }
 
@@ -29,6 +30,7 @@ const KIND_LABEL: Record<string, string> = {
 export function describeStep(s: Step): string {
   if (s.op === "goto") return `Open <code>${esc(s.path)}</code>`;
   if (s.op === "fill") return s.value === "" ? `Leave <b>${esc(s.field)}</b> empty` : `Type <code>${esc(s.value)}</code> into <b>${esc(s.field)}</b>`;
+  if (s.method === "CLICK") return `Click <b>“${esc(s.label)}”</b> <span class="muted">(button on ${esc(s.action)}, no form)</span>`;
   return `Click <b>“${esc(s.label)}”</b> <span class="muted">(${esc(s.method)} ${esc(s.action)})</span>`;
 }
 
@@ -69,7 +71,8 @@ function treeSvg(nodes: TreeNode[]): string {
     const name = n.id === "root" ? "Crawl (root disk)" : n.label;
     const chip = n.variant && n.variant !== "click" ? ` · ${n.variant}` : "";
     const badge = n.newFindings ? `<tspan class="nbug" dx="6">${n.newFindings} bug${n.newFindings > 1 ? "s" : ""}</tspan>` : "";
-    const tip = `${n.branchName ?? "root disk"} — ${n.status}${n.execMs ? ` in ${secs(n.execMs)}` : ""}${n.resultPath ? ` → ${n.resultPath}` : ""}${n.error ? " — " + n.error : ""}`;
+    const mut = n.mutation ? ` — JS click: ${n.mutation.network.length ? n.mutation.network.join(", ") : n.mutation.dom ? "DOM changed" : "no effect"}` : "";
+    const tip = `${n.branchName ?? "root disk"} — ${n.status}${n.execMs ? ` in ${secs(n.execMs)}` : ""}${n.resultPath ? ` → ${n.resultPath}` : ""}${mut}${n.error ? " — " + n.error : ""}`;
     return `<g class="node" data-node="${n.id}" transform="translate(${p.x},${p.y})"><title>${esc(tip)}</title><circle r="9" fill="${color(n)}"/><circle r="13" class="halo" stroke="${color(n)}"/><text x="18" y="4">${esc(name)}<tspan class="chip">${esc(chip)}</tspan>${badge}</text></g>`;
   }).join("");
   return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Branch tree">${edges}${dots}</svg>`;
@@ -84,7 +87,7 @@ export function renderHtml(r: ReportInput): string {
     const obs = observe(f);
     const steps = b.steps.map((s) => `<li>${describeStep(s)}</li>`).join("") + (obs ? `<li>${obs}</li>` : "");
     return `<article class="bug" data-nodes="${esc(b.nodes.join(" "))}" id="bug-${i + 1}">
-      <div class="bug-head"><span class="num">#${i + 1}</span>${sev(f.severity)}<span class="kind">${esc(KIND_LABEL[f.kind] ?? f.kind)}</span><span class="where">${esc(f.rawPath ?? f.url ?? "")}</span></div>
+      <div class="bug-head"><span class="num">#${i + 1}</span>${sev(f.severity)}<span class="kind">${esc(KIND_LABEL[f.kind] ?? f.kind)}</span>${fixBadge(r.fixes, i + 1)}<span class="where">${esc(f.rawPath ?? f.url ?? "")}</span></div>
       <h3>${esc(f.title)}</h3>
       <p class="detail">${esc(f.detail)}</p>
       <div class="bug-body">
@@ -104,7 +107,7 @@ code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#0e1527;
 header{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:12px}.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#7c9cff,#22c55e);display:grid;place-items:center;font-weight:800;color:#0b1020;font-size:20px}
 h1{margin:0;font-size:28px;letter-spacing:-.02em}.sub{color:var(--muted);margin-top:2px}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin:28px 0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:28px 0}
 .stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:16px 18px}
 .stat b{display:block;font-size:30px;letter-spacing:-.02em}.stat span{color:var(--muted);font-size:13px}.stat.bad b{color:var(--red)}.stat.good b{color:var(--green)}
 section{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:22px 22px 18px;margin-bottom:22px}
@@ -127,6 +130,16 @@ section h2{margin:0 0 4px;font-size:18px}section .lead{color:var(--muted);margin
 .repro h4{margin:0 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}.repro ol{margin:0 0 12px;padding-left:20px}.repro li{margin:4px 0}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0;font-size:13px}dt{color:var(--muted)}dd{margin:0}
 .muted{color:var(--muted)}footer{color:var(--muted);font-size:13px;text-align:center;margin-top:30px}
+.fixed-chip{background:#0f2e1d;color:#6ee7a0;border:1px solid #1d5a36;padding:2px 10px;border-radius:999px;font-weight:700;text-decoration:none}
+.fix{border:1px solid var(--line);background:var(--panel2);border-radius:16px;padding:18px;margin-bottom:16px}
+.fix-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}.fix h3{margin:10px 0 4px;font-size:17px}
+.st{padding:2px 10px;border-radius:999px;font-weight:700;font-size:12px}.st-fixed{background:#0f2e1d;color:#6ee7a0;border:1px solid #1d5a36}.st-failed{background:#3b1220;color:#ff8fa3;border:1px solid #5e1a30}
+.ba{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:12px 0}.ba figure{margin:0}.ba figcaption{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
+.ba .shot img{max-height:340px}
+.diff{background:#0a0f1d;border:1px solid var(--line);border-radius:12px;padding:12px 0;overflow:auto;max-height:360px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0}
+.diff span{display:block;padding:0 14px;white-space:pre}.diff .add{background:#0f2e1d;color:#a7f3c4}.diff .del{background:#3b1220;color:#ffb3c1}.diff .hunk{color:#7c9cff}.diff .meta{color:var(--muted)}
+.notes{font-size:13px;color:var(--muted);margin:10px 0 0;padding-left:18px}
+.combined{display:flex;gap:16px;align-items:center;flex-wrap:wrap;background:#0e1527;border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:14px}
 @media (max-width:820px){.stats{grid-template-columns:repeat(2,1fr)}.bug-body{grid-template-columns:1fr}}
 </style></head><body><div class="wrap">
 <header><div class="brand"><div class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0b1020" stroke-width="2.4" stroke-linecap="round"><circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/><path d="M6 7.2v1.8a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4V7.2M12 13v3.8"/></svg></div><div><h1>ForkQA report</h1><div class="sub">${esc(r.appName)} · ${esc(r.startedAt.toISOString().replace("T", " ").slice(0, 16))} UTC · explored on Archil copy-on-write branches</div></div></div></header>
@@ -135,7 +148,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0;font-size:1
   <div class="stat"><b>${branches}</b><span>disk branches explored</span></div>
   <div class="stat"><b>${r.pages.length}</b><span>pages crawled</span></div>
   <div class="stat"><b>${secs(r.totalMs)}</b><span>total wall time</span></div>
-  <div class="stat good"><b>${speedup.toFixed(1)}×</b><span>branch phase speedup (${r.mode}, ${r.concurrency} at a time)</span></div>
+${r.fixes ? `  <div class="stat good"><b>${r.fixes.items.filter((i) => i.status === "fixed").length}/${r.fixes.items.length}</b><span>auto-fixed by ${esc(r.fixes.model)}, verified by repro tests</span></div>
+` : ""}  <div class="stat good"><b>${speedup.toFixed(1)}×</b><span>branch phase speedup (${r.mode}, ${r.concurrency} at a time)</span></div>
 </div>
 <section><h2>State tree</h2><p class="lead">Every risky click (submit, delete, checkout) ran on its own writable fork of the disk, with a private copy of the app and its SQLite database. Red nodes hit a bug their parent state did not have. Click a node to filter the list.</p>
 <div class="tree">${treeSvg(r.nodes)}</div>
@@ -150,6 +164,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0;font-size:1
 <section><h2>Bugs</h2><p class="lead">Each bug comes with the branch it was found on and a Playwright test in <code>tests/</code> that fails until it is fixed.</p>
 <div class="filter" id="filter" hidden>Showing bugs from one branch <button id="clear">show all</button></div>
 ${bugCards || "<p>No bugs found. 🎉</p>"}</section>
+${r.fixes ? renderFixes(r.fixes, r.bugs.length) : ""}
 <footer>Generated by ForkQA · detectors: HTTP 5xx, console & exceptions, axe-core (serious/critical), 375px overflow, broken links, XSS probe, empty-submit data integrity</footer>
 </div>
 <script>
@@ -157,6 +172,37 @@ const nodes=document.querySelectorAll('.node'),bugs=document.querySelectorAll('.
 function show(id){nodes.forEach(n=>n.classList.toggle('sel',n.dataset.node===id));let any=0;bugs.forEach(b=>{const on=!id||b.dataset.nodes.split(" ").includes(id);b.hidden=!on;any+=on});filter.hidden=!id;}
 nodes.forEach(n=>n.addEventListener('click',()=>show(n.dataset.node)));document.getElementById('clear').onclick=()=>show(null);
 <\/script></body></html>`;
+}
+
+// ---------- auto-fix section ----------
+function fixBadge(fixes: FixSummary | undefined, n: number): string {
+  const it = fixes?.items.find((i) => i.bugNumber === n);
+  return it?.status === "fixed" ? `<a class="fixed-chip" href="#fix-${n}">✓ auto-fixed</a>` : "";
+}
+
+export function diffHtml(patch: string): string {
+  return patch.split("\n").filter((l, i, a) => i < a.length - 1 || l).map((l) => {
+    const cls = l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") || l.startsWith("index ") || l.startsWith("new file") ? "meta" : l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
+    return `<span class="${cls}">${esc(l) || " "}</span>`;
+  }).join("");
+}
+
+function renderFixes(fx: FixSummary, nBugs: number): string {
+  const fixed = fx.items.filter((i) => i.status === "fixed").length;
+  const attempts = fx.items.reduce((s, i) => s + i.attempts, 0);
+  const c = fx.combined;
+  const combined = c ? `<div class="combined"><span class="st ${c.specsPassed === c.specsTotal ? "st-fixed" : "st-failed"}">${c.specsPassed}/${c.specsTotal} repro tests pass</span><span>with <code>fixes/all-fixes.patch</code> (${c.included.length} fix${c.included.length === 1 ? "" : "es"} combined${c.skipped.length ? `, ${c.skipped.length} skipped as conflicting` : ""}) on branch <code>${esc(c.branch)}</code></span></div>` : "";
+  const cards = fx.items.map((it) => `<article class="fix" id="fix-${it.bugNumber}">
+    <div class="fix-head"><span class="num">#${it.bugNumber}</span><span class="st st-${it.status}">${it.status === "fixed" ? "✓ Fixed" : "✗ Not fixed"}</span><span class="kind">${esc(KIND_LABEL[it.kind] ?? it.kind)}</span><span class="muted">${it.attempts} attempt${it.attempts > 1 ? "s" : ""} · ${secs(it.ms)}</span><span class="where">${esc(it.branch)}</span></div>
+    <h3>${esc(it.title)}</h3>
+    ${it.explanation ? `<p class="detail">${esc(it.explanation)}</p>` : ""}
+    <div class="ba"><figure><figcaption>Before</figcaption>${it.beforeShot ? `<div class="shot"><img src="${it.beforeShot}" alt="before"></div>` : `<div class="shot none">no screenshot</div>`}</figure>
+    <figure><figcaption>After fix</figcaption>${it.afterShot ? `<div class="shot"><img src="${it.afterShot}" alt="after"></div>` : `<div class="shot none">no screenshot</div>`}</figure></div>
+    ${it.patch ? `<pre class="diff">${diffHtml(it.patch)}</pre>` : ""}
+    <ul class="notes">${it.notes.map((n) => `<li>${esc(n)}</li>`).join("")}${it.alsoFixed.length ? `<li>also makes these pass: ${esc(it.alsoFixed.join(", "))}</li>` : ""}${it.broke.length ? `<li style="color:var(--red)">breaks: ${esc(it.broke.join(", "))}</li>` : ""}${it.patchFile ? `<li>patch: <code>fixes/${esc(it.patchFile)}</code></li>` : ""}</ul>
+  </article>`).join("\n");
+  return `<section id="fixes"><h2>Fixes</h2><p class="lead">Each bug got its own branch from the pristine app checkpoint. ${esc(fx.model)} proposed an edit, the sandbox applied it, restarted the app and re-ran every repro test plus the detectors. ${fixed}/${nBugs} fixed in ${attempts} attempts, ${secs(fx.wallMs)} wall time.</p>
+${combined}${cards}</section>`;
 }
 
 // ---------- Playwright repro specs ----------
@@ -173,6 +219,7 @@ export function specFor(f: Finding, steps: Step[], branch: string): string {
   for (const s of steps) {
     if (s.op === "goto") { formPage = s.path; L.push(`  await page.goto(${q(s.path)});`); }
     else if (s.op === "fill") L.push(`  await page.locator(${q(s.selector)}).first().fill(${q(s.value)});`);
+    else if (s.method === "CLICK") L.push(`  page.on("dialog", (d) => d.accept());`, `  await page.locator(${q(s.selector)}).first().click(); // ${s.label} (JS-only button)`, `  await page.waitForLoadState("networkidle");`);
     else L.push(`  await page.locator(${q(s.selector)}).first().click(); // ${s.label}`, `  await page.waitForLoadState("load");`);
   }
   if (!steps.length && f.rawPath) L.push(`  await page.goto(${q(f.rawPath)});`);
@@ -182,7 +229,9 @@ export function specFor(f: Finding, steps: Step[], branch: string): string {
     case "xss": L.push(`  await expect(page.locator("[data-forkqa-xss]")).toHaveCount(0);`); break;
     case "a11y": L.push(`  const results = await new AxeBuilder({ page }).withRules([${q(f.rule ?? "")}]).analyze();`, `  expect(results.violations.map((v) => v.id)).toEqual([]);`); break;
     case "overflow": L.push(`  await page.setViewportSize({ width: 375, height: 812 });`, `  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);`, `  expect(overflow).toBeLessThanOrEqual(1);`); break;
-    case "broken-link": L.push(`  const res = await page.request.get(${q(f.href ?? "/")});`, `  expect(res.status()).toBeLessThan(400);`); break;
+    case "broken-link":
+      // Read the link as the user sees it, so a fix has to make that link work, not only the URL it used to point at.
+      L.push(`  const href = await page.getByRole("link", { name: ${q(f.linkText ?? "")} }).first().getAttribute("href");`, `  expect(href).toBeTruthy();`, `  const res = await page.request.get(new URL(href!, page.url()).toString());`, `  expect(res.status()).toBeLessThan(400);`); break;
     case "data": L.push(`  // An empty submission should be rejected and keep the user on the form, not be saved.`, `  expect(new URL(page.url()).pathname).toBe(${q(formPage.split("?")[0])});`); break;
     case "http": L.push(`  // A sub-resource failed to load on this page.`, `  const res = await page.request.get(${q(f.rawPath ?? "/")});`, `  expect(res.ok()).toBeTruthy();`); break;
   }
@@ -200,6 +249,8 @@ export function writeTestsScaffold(dir: string) {
 export default defineConfig({
   testDir: ".",
   workers: 1, // tests share one app; run them against a fresh copy (e.g. a new Archil branch) for clean state
+  timeout: 15_000,
+  expect: { timeout: 3_000 },
   use: { baseURL: process.env.BASE_URL ?? "http://localhost:3000" },
 });
 `);

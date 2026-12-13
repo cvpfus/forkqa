@@ -4,7 +4,9 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { bash, createRunDisk, getDiskById, needsInstall, setupBrowser, uploadApp, type Disk } from "./archil.js";
 import { explore, pathSteps } from "./explore.js";
-import { renderHtml, slug, specFor, writeTestsScaffold } from "./report.js";
+import { renderHtml, slug, specFor, writeTestsScaffold, type ReportInput } from "./report.js";
+import { fixAll } from "./fix.js";
+import { DEFAULT_FIX_MODEL, grokChat, stubChat } from "./llm.js";
 
 const HELP = `forkqa <app-dir> [options]
 
@@ -17,13 +19,17 @@ Options:
   --port <n>           port the app listens on; also passed as $PORT (default: 3000)
   --sequential         run branches one at a time (to measure the parallel speedup)
   --concurrency <n>    parallel sandboxes in the branch phase (default: 5)
-  --max-branches <n>   cap on branches (default: 24)
+  --max-branches <n>   cap on branches (default: 32)
   --max-depth <n>      how many risky actions deep to chain (default: 2)
   --max-pages <n>      pages to crawl from / (default: 12)
   --out <dir>          report directory (default: ./forkqa-report)
   --keep-disk          keep the run disk and its branches for inspection
+  --fix                after the report, let an LLM fix each bug on its own branch and verify
+                       the fix with the repro tests (needs XAI_API_KEY)
+  --fix-model <id>     model for --fix (default: ${DEFAULT_FIX_MODEL})
+  --fix-base-url <url> OpenAI-compatible API base URL (default: $FORKQA_LLM_BASE_URL or https://api.x.ai/v1)
 
-Env: ARCHIL_API_KEY (required), ARCHIL_REGION (default aws-us-east-1)`;
+Env: ARCHIL_API_KEY (required), ARCHIL_REGION (default aws-us-east-1), XAI_API_KEY (for --fix)`;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -32,11 +38,14 @@ const { values, positionals } = parseArgs({
     port: { type: "string", default: "3000" },
     sequential: { type: "boolean", default: false },
     concurrency: { type: "string", default: "5" },
-    "max-branches": { type: "string", default: "24" },
+    "max-branches": { type: "string", default: "32" },
     "max-depth": { type: "string", default: "2" },
     "max-pages": { type: "string", default: "12" },
     out: { type: "string", default: "forkqa-report" },
     "keep-disk": { type: "boolean", default: false },
+    fix: { type: "boolean", default: false },
+    "fix-model": { type: "string", default: DEFAULT_FIX_MODEL },
+    "fix-base-url": { type: "string", default: process.env.FORKQA_LLM_BASE_URL ?? "https://api.x.ai/v1" },
     help: { type: "boolean", short: "h", default: false },
   },
 });
@@ -44,6 +53,10 @@ const { values, positionals } = parseArgs({
 if (values.help || !positionals[0]) { console.log(HELP); process.exit(values.help ? 0 : 1); }
 if (!process.env.ARCHIL_API_KEY) { console.error("ARCHIL_API_KEY is not set. Create a key at https://console.archil.com and export it."); process.exit(1); }
 process.env.ARCHIL_REGION ||= "aws-us-east-1";
+if (values.fix && !process.env.XAI_API_KEY && !process.env.FORKQA_LLM_STUB) {
+  console.error("--fix needs an LLM key: export XAI_API_KEY=xai-... (create one at https://console.x.ai). Run without --fix to only find bugs.");
+  process.exit(1);
+}
 
 const appDir = path.resolve(positionals[0]);
 const outDir = path.resolve(values.out!);
@@ -100,11 +113,12 @@ try {
   writeTestsScaffold(path.join(outDir, "tests"));
   const totalMs = Date.now() - t0;
   const branchTimes = res.nodes.filter((n) => n.parentId && n.execMs).map((n) => (n.execMs ?? 0) + (n.branchMs ?? 0));
-  fs.writeFileSync(path.join(outDir, "index.html"), renderHtml({
+  const reportInput: ReportInput = {
     appName: path.basename(appDir), startedAt: new Date(t0), mode: values.sequential ? "sequential" : "parallel", concurrency,
     totalMs, setupMs, rootMs: res.rootMs, branchPhaseMs: res.branchPhaseMs, branchExecSumMs: res.branchExecSumMs, medianBranchMs: median(branchTimes),
     pages: res.pages, nodes: res.nodes, bugs,
-  }));
+  };
+  fs.writeFileSync(path.join(outDir, "index.html"), renderHtml(reportInput));
   fs.writeFileSync(path.join(outDir, "run.json"), JSON.stringify({ runId, disk: disk.name, totalMs, setupMs, rootMs: res.rootMs, branchPhaseMs: res.branchPhaseMs, branchExecSumMs: res.branchExecSumMs, branchCreateMs: res.branchCreateMs, nodes: res.nodes, findings: res.findings.map(({ shot, ...f }) => f) }, null, 2));
 
   const branches = res.nodes.length - 1;
@@ -114,6 +128,26 @@ try {
   for (const [i, b] of bugs.entries()) console.log(`   ${b.finding.severity === "high" ? "\x1b[31m●\x1b[0m" : "\x1b[33m●\x1b[0m"} ${String(i + 1).padStart(2)}. ${b.finding.title}  \x1b[2m[${b.branch}]\x1b[0m`);
   console.log(`  wall time ${(totalMs / 1000).toFixed(1)}s (setup ${(setupMs / 1000).toFixed(1)}s, crawl ${(res.rootMs / 1000).toFixed(1)}s, branches ${(res.branchPhaseMs / 1000).toFixed(1)}s)`);
   console.log(`  branch phase: ${(res.branchPhaseMs / 1000).toFixed(1)}s ${values.sequential ? "sequential" : `with ${concurrency} in parallel`} vs ${(res.branchExecSumMs / 1000).toFixed(1)}s of summed branch time (${(res.branchExecSumMs / res.branchPhaseMs).toFixed(1)}×)`);
+
+  if (values.fix && bugs.length) {
+    console.log("");
+    log(`auto-fix phase with ${values["fix-model"]}`);
+    const chat = process.env.FORKQA_LLM_STUB ? stubChat(process.env.FORKQA_LLM_STUB) : grokChat(process.env.XAI_API_KEY!, values["fix-model"]!, values["fix-base-url"]!);
+    const fixes = await fixAll(disk, bugs.map((b, i) => ({
+      number: i + 1, finding: b.finding, steps: pathSteps(res.nodes, b.finding.nodeId), testFile: b.testFile,
+      specSource: fs.readFileSync(path.join(outDir, "tests", b.testFile), "utf8"), appLog: nodeById.get(b.finding.nodeId)?.appLog,
+    })), { appDir, runId, start: values.start!, port: +values.port!, concurrency, model: values["fix-model"]!, chat, testsDir: path.join(outDir, "tests"), outDir, log });
+    reportInput.fixes = fixes;
+    fs.writeFileSync(path.join(outDir, "index.html"), renderHtml(reportInput));
+    fs.writeFileSync(path.join(outDir, "fixes", "fixes.json"), JSON.stringify(fixes.items.map(({ beforeShot, afterShot, ...it }) => it), null, 2));
+    const fixed = fixes.items.filter((i) => i.status === "fixed").length;
+    const attempts = fixes.items.reduce((s, i) => s + i.attempts, 0);
+    console.log("");
+    console.log(`  \x1b[1m${fixed}/${fixes.items.length} fixed, verified by repro tests\x1b[0m (${attempts} attempts, ${(fixes.wallMs / 1000).toFixed(1)}s, ${fixes.model})`);
+    for (const it of fixes.items) console.log(`   ${it.status === "fixed" ? "\x1b[32m✓\x1b[0m" : "\x1b[31m✗\x1b[0m"} ${String(it.bugNumber).padStart(2)}. ${it.title}  \x1b[2m[${it.attempts} attempt${it.attempts > 1 ? "s" : ""}${it.broke.length ? `, breaks ${it.broke.join(", ")}` : ""}]\x1b[0m`);
+    if (fixes.combined) console.log(`  all-fixes.patch: ${fixes.combined.specsPassed}/${fixes.combined.specsTotal} repro tests pass with every fix applied together`);
+    console.log(`  patches: ${path.relative(process.cwd(), path.join(outDir, "fixes")) || "fixes"}/`);
+  }
   console.log(`  report: ${path.relative(process.cwd(), path.join(outDir, "index.html")) || outDir}`);
 } catch (e) {
   console.error("\n\x1b[31mForkQA failed:\x1b[0m", e instanceof Error ? e.message : e);

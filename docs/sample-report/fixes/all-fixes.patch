@@ -1,0 +1,74 @@
+diff --git a/server.mjs b/server.mjs
+index e08abda..d4661cd 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -36,7 +36,7 @@ const css = `
+   label{display:block;font-weight:600;margin:8px 0 4px}
+   footer{max-width:880px;margin:20px auto;padding:20px;color:#374151;display:flex;gap:16px}
+   footer a{color:#14532d}
+-  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:620px;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
++  .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:100%;max-width:100%;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
+   .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #e5e7eb}
+   .qty{display:inline-flex;align-items:center;gap:8px;margin-left:8px}.qty-btn{padding:2px 10px;font-weight:700}
+   .review{border-left:3px solid #14532d;padding:4px 10px;margin:8px 0;background:#fff}
+@@ -55,13 +55,13 @@ document.addEventListener("click", async (e) => {
+ function layout(title, body) {
+   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Pinewood Shop</title><style>${css}</style></head>
+ <body><header><a class="logo" href="/">Pinewood</a><a href="/">Shop</a><a href="/cart">Cart</a></header><main>${body}</main>
+-<footer><a href="/about">About us</a><a href="/shiping">Shipping info</a></footer>${SCRIPT}</body></html>`;
++<footer><a href="/about">About us</a><a href="/shipping">Shipping info</a></footer>${SCRIPT}</body></html>`;
+ }
+ 
+ function home() {
+   const products = db.prepare("SELECT * FROM products").all();
+   return layout("Shop", `<h1>Winter essentials</h1>
+-  <form method="GET" action="/search" style="margin-bottom:16px"><input type="search" name="q"> <button>Search</button></form>
++  <form method="GET" action="/search" style="margin-bottom:16px"><label for="q">Search</label><input id="q" type="search" name="q"> <button>Search</button></form>
+   <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p></div>`).join("")}</div>`);
+ }
+ 
+@@ -71,7 +71,7 @@ function product(id, error = "") {
+   const reviews = db.prepare("SELECT * FROM reviews WHERE product_id=? ORDER BY id").all(id);
+   return layout(p.name, `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><h1>${esc(p.name)}</h1><p>${esc(p.blurb)}</p><p class="price">${money(p.price)}</p>
+   <form method="POST" action="/cart/add/${p.id}"><label for="qty">Quantity</label><input id="qty" type="number" name="qty" value="1"> <button>Add to cart</button></form></div>
+-  <h2>Reviews</h2>${reviews.map((r) => `<div class="review"><strong>${r.name}</strong>: ${esc(r.body)}</div>`).join("")}
++  <h2>Reviews</h2>${reviews.map((r) => `<div class="review"><strong>${esc(r.name)}</strong>: ${esc(r.body)}</div>`).join("")}
+   ${error ? `<p role="alert" style="color:#7f1d1d">${esc(error)}</p>` : ""}
+   <form method="POST" action="/product/${p.id}/review" class="card"><label for="name">Your name</label><input id="name" name="name"><label for="body">Review</label><textarea id="body" name="body"></textarea><p><button>Post review</button></p></form>`);
+ }
+@@ -115,27 +115,26 @@ http.createServer((req, res) => {
+         return redirect(res, "/product/" + m[1]);
+       }
+       if (req.method === "POST" && (m = url.pathname.match(/^\/cart\/add\/(\d+)$/))) {
+-        // BUG 6: quantity is never validated, so an empty quantity is stored as a 0-quantity line.
+-        db.prepare("INSERT INTO cart_items(product_id,qty) VALUES (?,?)").run(+m[1], Number(form.get("qty")));
++        const raw = form.get("qty");
++        const qty = Number(raw);
++        if (raw == null || String(raw).trim() === "" || !Number.isFinite(qty) || qty < 1) {
++          return redirect(res, "/product/" + m[1]);
++        }
++        db.prepare("INSERT INTO cart_items(product_id,qty) VALUES (?,?)").run(+m[1], qty);
+         return redirect(res, "/cart");
+       }
+       if (req.method === "GET" && url.pathname === "/cart") return send(res, 200, cart());
+       if (req.method === "POST" && (m = url.pathname.match(/^\/cart\/delete\/(\d+)$/))) {
+         const item = db.prepare("SELECT * FROM cart_items WHERE id=?").get(+m[1]);
+         db.prepare("DELETE FROM cart_items WHERE id=?").run(+m[1]);
+-        // BUG 2: re-reads the row it just deleted to build a flash message -> TypeError -> 500.
+-        const again = db.prepare("SELECT * FROM cart_items WHERE id=?").get(item.id);
+-        return redirect(res, "/cart?removed=" + again.product_id);
++        return redirect(res, "/cart?removed=" + (item ? item.product_id : ""));
+       }
+       if (req.method === "POST" && (m = url.pathname.match(/^\/api\/cart\/(\d+)\/qty$/))) {
+         const item = db.prepare("SELECT * FROM cart_items WHERE id=?").get(+m[1]);
+         const next = item.qty + (JSON.parse(body || "{}").delta || 0);
+         if (next <= 0) {
+           db.prepare("DELETE FROM cart_items WHERE id=?").run(item.id);
+-          // BUG 7: decrementing the last unit removes the row, then reads it back -> TypeError -> 500 (JS-only button).
+-          const left = db.prepare("SELECT qty FROM cart_items WHERE id=?").get(item.id);
+-          const out = JSON.stringify({ qty: left.qty });
+-          res.writeHead(200, { "content-type": "application/json" }); return res.end(out);
++          res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: 0 }));
+         }
+         db.prepare("UPDATE cart_items SET qty=? WHERE id=?").run(next, item.id);
+         res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: next }));
