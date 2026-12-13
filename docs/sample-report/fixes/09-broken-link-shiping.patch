@@ -1,8 +1,8 @@
 diff --git a/server.mjs b/server.mjs
-index e08abda..204aa5d 100644
+index a2166ff..50307e4 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -55,7 +55,7 @@ document.addEventListener("click", async (e) => {
+@@ -62,7 +62,7 @@ document.addEventListener("click", async (e) => {
  function layout(title, body) {
    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Pinewood Shop</title><style>${css}</style></head>
  <body><header><a class="logo" href="/">Pinewood</a><a href="/">Shop</a><a href="/cart">Cart</a></header><main>${body}</main>

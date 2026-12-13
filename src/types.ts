@@ -6,7 +6,7 @@ export type Step =
 
 export type Variant = "valid" | "empty" | "xss" | "click";
 
-export type FindingKind = "server-error" | "xss" | "a11y" | "overflow" | "broken-link" | "data" | "console" | "exception" | "http";
+export type FindingKind = "server-error" | "xss" | "a11y" | "overflow" | "broken-link" | "data" | "console" | "exception" | "http" | "target";
 
 export interface Finding {
   key: string;
@@ -22,6 +22,8 @@ export interface Finding {
   target?: string;
   href?: string;
   linkText?: string;
+  locator?: string;
+  locators?: string[];
   method?: string;
   reqPath?: string;
 }
@@ -30,6 +32,9 @@ export interface Mutation { network: string[]; dom: boolean; any: boolean }
 
 export interface FormAction {
   /** true for a click target outside a form submit (button, [onclick], role=button) */
+  locator?: string;
+  locatedBy?: string;
+  unnamed?: boolean;
   js?: boolean;
   signature: string;
   pagePath: string;
@@ -50,6 +55,7 @@ export interface AgentResult {
   resultPath?: string;
   dbDelta?: Record<string, number>;
   mutation?: Mutation;
+  targetError?: { count: number; locator: string };
   checkpoint?: string;
   checkpointError?: string;
   error?: string;

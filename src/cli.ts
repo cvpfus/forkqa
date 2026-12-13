@@ -92,7 +92,10 @@ try {
   for (const f of fs.readdirSync(path.join(outDir, "tests"))) if (f.endsWith(".spec.ts")) fs.rmSync(path.join(outDir, "tests", f));
   const nodeById = new Map(res.nodes.map((n) => [n.id, n]));
   const sevRank = { high: 0, medium: 1 } as const;
-  const ordered = [...res.findings].sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+  // "target" findings (a recorded locator matched 0 or 2+ elements on replay) are exploration warnings, not app bugs:
+  // they get their own report section and are never handed to auto-fix.
+  const ordered = [...res.findings].filter((f) => f.kind !== "target").sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+  const targetIssues = res.findings.filter((f) => f.kind === "target");
   const diskCache = new Map<string, Disk>();
   const bugs = await Promise.all(ordered.map(async (f, i) => {
     const node = nodeById.get(f.nodeId)!;
@@ -116,7 +119,7 @@ try {
   const reportInput: ReportInput = {
     appName: path.basename(appDir), startedAt: new Date(t0), mode: values.sequential ? "sequential" : "parallel", concurrency,
     totalMs, setupMs, rootMs: res.rootMs, branchPhaseMs: res.branchPhaseMs, branchExecSumMs: res.branchExecSumMs, medianBranchMs: median(branchTimes),
-    pages: res.pages, nodes: res.nodes, bugs,
+    pages: res.pages, nodes: res.nodes, bugs, targetIssues: targetIssues.map((f) => ({ finding: f, branch: nodeById.get(f.nodeId)?.branchName ?? f.nodeId })),
   };
   fs.writeFileSync(path.join(outDir, "index.html"), renderHtml(reportInput));
   fs.writeFileSync(path.join(outDir, "run.json"), JSON.stringify({ runId, disk: disk.name, totalMs, setupMs, rootMs: res.rootMs, branchPhaseMs: res.branchPhaseMs, branchExecSumMs: res.branchExecSumMs, branchCreateMs: res.branchCreateMs, nodes: res.nodes, findings: res.findings.map(({ shot, ...f }) => f) }, null, 2));

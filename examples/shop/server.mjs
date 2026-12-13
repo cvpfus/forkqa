@@ -39,6 +39,7 @@ const css = `
   .checkout-bar{display:flex;justify-content:space-between;align-items:center;width:620px;margin-top:16px;padding:16px;background:#fff;border-radius:12px;box-shadow:0 1px 3px #0002}
   .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #e5e7eb}
   .qty{display:inline-flex;align-items:center;gap:8px;margin-left:8px}.qty-btn{padding:2px 10px;font-weight:700}
+  .later-btn{background:#e5e7eb;color:#1f2933;padding:6px 9px;line-height:0}
   .review{border-left:3px solid #14532d;padding:4px 10px;margin:8px 0;background:#fff}
 `;
 
@@ -48,6 +49,12 @@ document.addEventListener("click", async (e) => {
   const b = e.target.closest(".qty-btn");
   if (!b) return;
   const r = await fetch("/api/cart/" + b.dataset.id + "/qty", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ delta: Number(b.dataset.delta) }) });
+  if (r.ok) location.reload();
+});
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest(".later-btn");
+  if (!b) return;
+  const r = await fetch("/api/saved/" + b.dataset.id, { method: "POST" });
   if (r.ok) location.reload();
 });
 </script>`;
@@ -62,7 +69,7 @@ function home() {
   const products = db.prepare("SELECT * FROM products").all();
   return layout("Shop", `<h1>Winter essentials</h1>
   <form method="GET" action="/search" style="margin-bottom:16px"><input type="search" name="q"> <button>Search</button></form>
-  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p></div>`).join("")}</div>`);
+  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p><button type="button" class="later-btn" data-id="${p.id}"><svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M3 2h10v12l-5-3-5 3V2z" fill="currentColor"/></svg></button></div>`).join("")}</div>`);
 }
 
 function product(id, error = "") {
@@ -139,6 +146,13 @@ http.createServer((req, res) => {
         }
         db.prepare("UPDATE cart_items SET qty=? WHERE id=?").run(next, item.id);
         res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: next }));
+      }
+      if (req.method === "POST" && (m = url.pathname.match(/^\/api\/saved\/(\d+)$/))) {
+        const p = db.prepare("SELECT id, name FROM products WHERE id=?").get(+m[1]);
+        if (!p) { res.writeHead(404, { "content-type": "application/json" }); return res.end("{}"); }
+        // BUG 8: the icon-only "save for later" button on each product card crashes with a 500, but only for Wool Socks.
+        if (p.name === "Wool Socks") throw new Error("save-for-later is not implemented for Wool Socks");
+        res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ saved: p.id }));
       }
       if (req.method === "POST" && url.pathname === "/checkout") {
         const items = db.prepare("SELECT c.qty, p.price FROM cart_items c JOIN products p ON p.id=c.product_id").all();

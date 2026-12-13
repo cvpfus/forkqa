@@ -1,0 +1,13 @@
+diff --git a/server.mjs b/server.mjs
+index a2166ff..cfe9923 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -69,7 +69,7 @@ function home() {
+   const products = db.prepare("SELECT * FROM products").all();
+   return layout("Shop", `<h1>Winter essentials</h1>
+   <form method="GET" action="/search" style="margin-bottom:16px"><input type="search" name="q"> <button>Search</button></form>
+-  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p><button type="button" class="later-btn" data-id="${p.id}"><svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M3 2h10v12l-5-3-5 3V2z" fill="currentColor"/></svg></button></div>`).join("")}</div>`);
++  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p><button type="button" class="later-btn" data-id="${p.id}" aria-label="Save ${esc(p.name)} for later"><svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M3 2h10v12l-5-3-5 3V2z" fill="currentColor"/></svg></button></div>`).join("")}</div>`);
+ }
+ 
+ function product(id, error = "") {
