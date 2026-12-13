@@ -1,16 +1,16 @@
 diff --git a/server.mjs b/server.mjs
-index c1e00cf..b97e5a3 100644
+index e08abda..bf1f50c 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -103,8 +103,12 @@ http.createServer((req, res) => {
+@@ -115,8 +115,12 @@ http.createServer((req, res) => {
          return redirect(res, "/product/" + m[1]);
        }
        if (req.method === "POST" && (m = url.pathname.match(/^\/cart\/add\/(\d+)$/))) {
 -        // BUG 6: quantity is never validated, so an empty quantity is stored as a 0-quantity line.
 -        db.prepare("INSERT INTO cart_items(product_id,qty) VALUES (?,?)").run(+m[1], Number(form.get("qty")));
-+        const rawQty = (form.get("qty") || "").trim();
-+        const qty = Number(rawQty);
-+        if (!/^[1-9]\d*$/.test(rawQty) || !Number.isInteger(qty) || qty < 1) {
++        const raw = form.get("qty");
++        const qty = Number(raw);
++        if (raw == null || String(raw).trim() === "" || !Number.isFinite(qty) || qty < 1) {
 +          return redirect(res, "/product/" + m[1]);
 +        }
 +        db.prepare("INSERT INTO cart_items(product_id,qty) VALUES (?,?)").run(+m[1], qty);

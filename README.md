@@ -1,12 +1,12 @@
 # ForkQA
 
-**Fork-powered UI QA.** ForkQA crawls your web app inside [Archil](https://archil.com) sandboxes. Every risky click (submit, delete, checkout) runs on its **own copy-on-write branch of the disk**, so destructive paths get explored safely, in parallel, each with a private copy of the app and its database. You get a polished HTML bug report and a Playwright regression test for every bug.
+**Fork-powered UI QA.** ForkQA crawls your web app inside [Archil](https://archil.com) sandboxes. Every risky click (form submit, JS-only button, delete, checkout) runs on its **own copy-on-write branch of the disk**, so destructive paths get explored safely, in parallel, each with a private copy of the app and its database. You get a polished HTML bug report and a Playwright regression test for every bug.
 
 ```
 npx forkqa ./my-app --start "npm start" --port 3000
 ```
 
-![ForkQA report](docs/report.png)
+![ForkQA report](docs/img/js-report.png)
 
 ## Why forking matters
 
@@ -18,23 +18,24 @@ With Archil, ForkQA does this instead:
 2. It **checkpoints the disk** (about 15 ms inside the sandbox) when it reaches a state with risky actions.
 3. For each risky action and input variant (valid, empty, XSS probe), it **creates a branch** from that checkpoint. That is an instant writable fork of the app, its `node_modules`, Chromium, and the SQLite file.
 4. Up to 5 sandboxes press those buttons at the same time, each on its own branch. Writes never leak between branches or back to the parent.
-5. A branch that reaches a new state (an item in the cart, say) is checkpointed again and its own risky actions get branched. That builds a **state tree**, which is how ForkQA reaches "remove an item from the cart". That bug only exists after another destructive action.
+5. Buttons outside forms (`<button>`, `[onclick]`, `role=button`) are branched the same way. The click measures its own effect (a POST/PUT/PATCH/DELETE request or a DOM change), and only branches where something changed are explored further.
+6. A branch that reaches a new state (an item in the cart, say) is checkpointed again and its own risky actions get branched. That builds a **state tree**, which is how ForkQA reaches "remove an item from the cart". That bug only exists after another destructive action.
 
 ## Measured on the demo shop
 
-These are real runs against [`examples/shop`](examples/shop) on Archil `aws-us-east-1` (free plan, 2 vCPU sandboxes), on 13 Dec 2026.
+Real runs against [`examples/shop`](examples/shop) (7 planted bugs, one of them behind a JS-only button) on Archil `aws-us-east-1` (free plan, 2 vCPU sandboxes), on 13 Dec 2026.
 
 | | Parallel (5 sandboxes) | `--sequential` |
 |---|---|---|
-| Planted bugs found | **6 / 6**, 0 false positives | 6 / 6 |
-| Disk branches explored | 19 (depth 2) | 19 |
-| Branch phase wall time | **18.9–19.6 s** (three runs) | 81.8 s |
-| Total wall time | 57.5–61.1 s | 123.1 s |
+| Planted bugs found | **7 / 7**, 0 false positives | 7 / 7 |
+| Disk branches explored | 25 (depth 2) | 25 |
+| Branch phase wall time | **25.0 s and 26.6 s** (two runs) | 110.7 s |
+| Total wall time (setup, crawl, branches) | 69.3–75.5 s | 150.6 s |
 
-- The branch phase is **4.3× faster** in parallel than truly sequential (81.8 s vs about 19 s).
-- Fixed costs per run: about 30 s to put Chromium and its libs on a fresh disk, then about 4 s to crawl 5 pages.
-- One branch takes about 3.2 s (median) for a fresh microVM, app start, Chromium, all detectors and a checkpoint. `createBranch` + `getDisk` adds a median of 1.2 s, measured from the CLI host.
-- The 6 generated Playwright tests all **fail against the buggy shop**, for the right reason. They are real repros.
+- The branch phase is about **4.2–4.4× faster** in parallel than truly sequential (110.7 s vs 25.0–26.6 s).
+- Without the JS-action branching, the same shop gives 6 / 7 over 19 branches (63.3 s, branch phase 20.4 s). The JS-only "−" quantity button is never clicked.
+- Fixed costs per run: about 32 s to put Chromium and its libs on a fresh disk, then about 4 s to crawl 5 pages.
+- The 7 generated Playwright tests all **fail against the buggy shop**, for the right reason. They are real repros.
 
 Planted bugs and the detector meant to catch each one are listed in [`examples/shop/BUGS.md`](examples/shop/BUGS.md).
 
@@ -88,9 +89,11 @@ After the report, every bug gets its **own branch from the pristine checkpoint**
 
 Your local files are never touched. Results go to `forkqa-report/fixes/<bug>.patch`, `all-fixes.patch` and `fixes.json`, plus a **Fixes** section in the report with before/after screenshots and diffs.
 
-**Measured on the demo shop** (13 Dec 2026, grok-4.7): **6/6 fixed** in 7 attempts. One bug (empty quantity) needed the retry. The fix phase took 84 s, and the whole run, crawl and combined check included, took 152 s. `all-fixes.patch` applies with `git apply` to a clean `examples/shop`, and then all 6 generated specs pass locally.
+**Fixes address the root cause.** The prompt forbids adding routes, pages or handlers to silence a detector. A guard also rejects a patch before it runs if it adds a route-registration line or a new file under `pages/`, `routes/`, `app/` or `views/`. For a broken link it also requires that the broken target is edited where it is defined. The generated spec for a broken link reads the link's real `href` from the page, so the fix has to make that link work.
 
-![Fixes section](docs/fixes.png)
+**Measured on the demo shop** (13 Dec 2026, grok-4.7): **7/7 fixed** in 7 attempts, in a 70.1 s fix phase (143.5 s for the whole run including exploration and cleanup). `all-fixes.patch` applies with `git apply` to a clean `examples/shop`, and then all 7 generated specs pass locally. The broken-link fix now edits the footer `href` from `/shiping` to `/shipping` instead of adding a route. An earlier run of this version on a shop without a `/shipping` page was 6/7: the guard rejected both attempts to add a page, and no existing page was left to link to.
+
+![Fixes section](docs/img/js-fixes-top.png)
 
 ## Detectors
 
@@ -150,11 +153,11 @@ await disk.delete();                                             // removes the 
 
 ## Known limits
 
-- Only HTML `<form>` actions are explored. JS-only buttons (`onclick` without a form) are not branched yet.
+- JS-only actions are found by a heuristic: visible, enabled `<button>`, `[onclick]`, `[role=button]` and `input[type=button]` elements that are not real links or form submit buttons. Elements with `aria-expanded`/`aria-haspopup`, tabs, and labels like "close" or "menu" are skipped as pure UI toggles. Click targets without a stable `id`, `aria-label` or text (icon-only buttons with no name) are matched by tag and text, so they may be missed or replayed on the wrong element. Drag, hover and keyboard-only actions are not explored.
 - Cookies and localStorage carry over between branches through a storage-state file on the disk. Anything kept in server memory instead of on disk is not forked.
 - Each run spends about 30 s installing Chromium on a fresh disk.
 - An optional LLM vision judge is planned but not implemented.
-- Auto-fix sends the app's text sources to the LLM provider (up to 200 KB) and only edits those files. Fixes satisfy the generated specs, which can be narrower than the real intent. The demo's broken-link fix added a `/shiping` route instead of correcting the link, for example.
+- Auto-fix sends the app's text sources to the LLM provider (up to 200 KB) and only edits those files. The root-cause guard is a heuristic on added lines, so it can reject a legitimate patch that adds a route, and it cannot tell a good fix from a bad one that avoids adding routes. Fixes still only have to satisfy the generated specs.
 
 ## License
 

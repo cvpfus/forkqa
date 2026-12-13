@@ -1,0 +1,16 @@
+diff --git a/server.mjs b/server.mjs
+index e08abda..fcde1cb 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -132,10 +132,7 @@ http.createServer((req, res) => {
+         const next = item.qty + (JSON.parse(body || "{}").delta || 0);
+         if (next <= 0) {
+           db.prepare("DELETE FROM cart_items WHERE id=?").run(item.id);
+-          // BUG 7: decrementing the last unit removes the row, then reads it back -> TypeError -> 500 (JS-only button).
+-          const left = db.prepare("SELECT qty FROM cart_items WHERE id=?").get(item.id);
+-          const out = JSON.stringify({ qty: left.qty });
+-          res.writeHead(200, { "content-type": "application/json" }); return res.end(out);
++          res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: 0 }));
+         }
+         db.prepare("UPDATE cart_items SET qty=? WHERE id=?").run(next, item.id);
+         res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ qty: next }));
