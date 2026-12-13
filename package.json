@@ -8,7 +8,8 @@
   },
   "files": [
     "dist",
-    "agent"
+    "agent",
+    "skills"
   ],
   "scripts": {
     "build": "tsc",

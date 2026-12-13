@@ -105,6 +105,79 @@ Your local files are never touched. Results go to `forkqa-report/fixes/<bug>.pat
 
 ![Fixes section](docs/img/role-fix-card.png)
 
+## Use from your agent
+
+ForkQA ships an MCP server (`forkqa mcp`, stdio) and an agent skill, so Claude Code, Codex, Cursor and any other MCP client can run it on the app they are editing.
+
+### 1. Build and point your agent at it
+
+```bash
+git clone git@github.com:cvpfus/forkqa.git && cd forkqa && npm install && npm run build
+export ARCHIL_API_KEY=...   # sandboxes, https://console.archil.com
+export XAI_API_KEY=...      # only for fix:true
+```
+
+Below, `/abs/path/forkqa` is where you cloned it. The server reads `ARCHIL_API_KEY` and `XAI_API_KEY` from its own environment; they are never returned in tool output or logs.
+
+**Claude Code** (docs: `claude mcp add`, everything after `--` is the server command):
+
+```bash
+claude mcp add --env ARCHIL_API_KEY=$ARCHIL_API_KEY --env XAI_API_KEY=$XAI_API_KEY --transport stdio forkqa -- node /abs/path/forkqa/dist/cli.js mcp
+```
+
+**Cursor**: `.cursor/mcp.json` in your project (or `~/.cursor/mcp.json` for every project):
+
+```json
+{
+  "mcpServers": {
+    "forkqa": {
+      "command": "node",
+      "args": ["/abs/path/forkqa/dist/cli.js", "mcp"],
+      "env": { "ARCHIL_API_KEY": "${env:ARCHIL_API_KEY}", "XAI_API_KEY": "${env:XAI_API_KEY}" }
+    }
+  }
+}
+```
+
+**Codex**: `~/.codex/config.toml` (or `.codex/config.toml` in a trusted project). `env_vars` forwards variables from your shell, so no key is written to disk:
+
+```toml
+[mcp_servers.forkqa]
+command = "node"
+args = ["/abs/path/forkqa/dist/cli.js", "mcp"]
+env_vars = ["ARCHIL_API_KEY", "XAI_API_KEY"]
+```
+
+Or `codex mcp add forkqa --env ARCHIL_API_KEY=... -- node /abs/path/forkqa/dist/cli.js mcp`.
+
+**Any other MCP client**: a stdio server with command `node`, args `["/abs/path/forkqa/dist/cli.js", "mcp"]` and the two env vars. `npm link` also puts `forkqa` on your PATH, then the command is just `forkqa mcp`.
+
+### 2. Tools
+
+| Tool | What it does |
+| --- | --- |
+| `forkqa_run` | Starts a background run (`path`, `start`, `port`, `fix`, `maxBranches`, `maxDepth`, `maxPages`, `concurrency`, `sequential`, `out`, `keepDisk`, `fixModel`), returns a `runId` at once. One active run at a time. |
+| `forkqa_status` | `state` (running, done, failed), `phase`, branches done, last log lines. |
+| `forkqa_findings` | Compact bug list: id, detector, severity, page, triggering action, branch path, repro spec path, screenshot path, report path. |
+| `forkqa_fixes` | Per-bug fix status and patch (inline when small, else a file path), plus `all-fixes.patch`. Nothing is applied. |
+| `forkqa_run_and_wait` | Blocking variant with MCP progress notifications. A run takes about 70-210 s, so prefer `forkqa_run` + `forkqa_status` if your client has a short tool timeout. |
+
+Runs write to `./forkqa-report/<runId>/` in the server's working directory (override with `out`). Try it without an agent: `node scripts/mcp-client-demo.mjs examples/shop --fix` drives the server with the SDK client.
+
+### 3. Install the skill
+
+The skill (`skills/forkqa/SKILL.md`, [agentskills.io](https://agentskills.io) format) tells the agent when to run ForkQA, how to read findings and to review patches before `git apply`. Copy or symlink the folder into your agent's skills directory:
+
+| Agent | Project | All projects |
+| --- | --- | --- |
+| Claude Code | `.claude/skills/forkqa/` | `~/.claude/skills/forkqa/` |
+| Codex | `.agents/skills/forkqa/` | `~/.agents/skills/forkqa/` |
+| Cursor | `.cursor/skills/forkqa/` (or `.agents/skills/`) | `~/.cursor/skills/forkqa/` |
+
+```bash
+mkdir -p ~/.claude/skills && ln -s /abs/path/forkqa/skills/forkqa ~/.claude/skills/forkqa
+```
+
 ## Detectors
 
 All detectors are deterministic. They run on every page and after every action:
@@ -169,6 +242,7 @@ await disk.delete();                                             // removes the 
 - Each run spends about 30 s installing Chromium on a fresh disk.
 - An optional LLM vision judge is planned but not implemented.
 - Auto-fix sends the app's text sources to the LLM provider (up to 200 KB) and only edits those files. The root-cause guard is a heuristic on added lines, so it can reject a legitimate patch that adds a route, and it cannot tell a good fix from a bad one that avoids adding routes. Fixes still only have to satisfy the generated specs.
+- Over MCP only one run can be active at a time (the Archil free plan allows 5 concurrent execs). Run state is kept in memory: restarting the MCP server forgets earlier runIds, but their report folders stay on disk.
 
 ## License
 
