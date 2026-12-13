@@ -68,4 +68,32 @@ export interface TreeNode {
   resultPath?: string;
   dbDelta?: Record<string, number>;
   error?: string;
+  appLog?: string;
+}
+
+export interface FixItem {
+  bugNumber: number;
+  testFile: string;
+  title: string;
+  kind: string;
+  status: "fixed" | "failed";
+  attempts: number;
+  explanation: string;
+  patch: string;
+  patchFile?: string;
+  beforeShot: string | null;
+  afterShot: string | null;
+  alsoFixed: string[];
+  broke: string[];
+  notes: string[];
+  ms: number;
+  branch: string;
+}
+
+export interface FixSummary {
+  model: string;
+  wallMs: number;
+  items: FixItem[];
+  combinedPatch: boolean;
+  combined?: { included: number[]; skipped: { bugNumber: number; reason: string }[]; specsPassed: number; specsTotal: number; failures: string[]; branch: string };
 }

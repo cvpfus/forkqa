@@ -3,11 +3,27 @@
   "version": "0.1.0",
   "description": "Fork-powered UI QA: explore every risky click of your web app in parallel copy-on-write Archil branches.",
   "type": "module",
-  "bin": { "forkqa": "dist/cli.js" },
-  "files": ["dist", "agent"],
-  "scripts": { "build": "tsc", "prepare": "tsc" },
-  "engines": { "node": ">=22" },
+  "bin": {
+    "forkqa": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "agent"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "tsc",
+    "test": "tsc && node --test test/"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "license": "MIT",
-  "dependencies": { "disk": "^1.20.0" },
-  "devDependencies": { "typescript": "^5.7.0", "@types/node": "^22.10.0" }
+  "dependencies": {
+    "disk": "^1.20.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "@types/node": "^22.10.0"
+  }
 }
