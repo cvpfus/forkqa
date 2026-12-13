@@ -12,6 +12,13 @@ npx forkqa ./my-app --start "npm start" --port 3000
 
 Testing a UI means pressing the dangerous buttons: *Delete*, *Checkout*, *Submit with an empty form*. On a shared environment each of those changes the state for the next test, so explorers either avoid them or run them one by one and reset the database in between.
 
+A concrete example from the demo shop: you want to try *Checkout* three ways (valid details, an empty form, an XSS probe). After the valid checkout succeeds, the cart is empty, stock has dropped and an order sits in the database. The "empty form" attempt now runs against an empty cart, so it is really testing "checkout with nothing to buy", and its result is meaningless. The usual fixes are both bad:
+
+- **Reset between attempts.** Wipe and reseed the database, restart the app, and replay every step from the home page back to the checkout. That is slow, and it gets slower the deeper the action sits.
+- **Run attempts one at a time.** They share one database, so running them together would let them overwrite each other.
+
+Forking removes both problems: every attempt starts from the exact same snapshot, nothing is replayed, and attempts run side by side. On the demo shop the branch phase takes about 25–27 s in parallel against 110.7 s sequentially (see [Measured on the demo shop](#measured-on-the-demo-shop)).
+
 With Archil, ForkQA does this instead:
 
 1. It starts the app once on a throwaway disk and crawls it.
