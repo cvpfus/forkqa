@@ -15,6 +15,7 @@ export interface ExploreOptions {
 export interface ExploreResult {
   nodes: TreeNode[];
   findings: Finding[];        // unique, in discovery order
+  hits: Record<string, string[]>; // finding key -> every node that hit it
   pages: { path: string; status: number }[];
   rootMs: number;
   branchPhaseMs: number;      // wall time of the branch phase
@@ -50,9 +51,14 @@ export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreRes
   const nodes: TreeNode[] = [];
   const byId = new Map<string, TreeNode>();
   const unique = new Map<string, Finding>();
-  const known = () => [...unique.keys()];
+  // A node is red when it finds something its own ancestors had not already seen, so two sibling
+  // branches that both reach the same crash are both red. The bug list is deduplicated globally.
+  const nodeKeys = new Map<string, string[]>();
+  const pathKnown = (parentId: string) => { const ks: string[] = []; for (let p = byId.get(parentId); p; p = p.parentId ? byId.get(p.parentId) : undefined) ks.push(...(nodeKeys.get(p.id) ?? [])); return ks; };
   const addFindings = (node: TreeNode, fs: Finding[]) => {
-    for (const f of fs) if (!unique.has(f.key)) { unique.set(f.key, f); node.newFindings++; }
+    nodeKeys.set(node.id, fs.map((f) => f.key));
+    node.newFindings = fs.length;
+    for (const f of fs) if (!unique.has(f.key)) unique.set(f.key, f);
   };
 
   // ---- root: crawl on the run disk itself ----
@@ -98,7 +104,7 @@ export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreRes
       branchCreateMs.push(ms);
       node.branchMs = ms;
       node.diskId = disk.id;
-      const r = await runAgent(disk, { mode: "action", nodeId: node.id, start: o.start, port: o.port, steps: node.steps, variant: node.variant, signature: node.signature, checkpoint: "cp-" + node.id, knownKeys: known() });
+      const r = await runAgent(disk, { mode: "action", nodeId: node.id, start: o.start, port: o.port, steps: node.steps, variant: node.variant, signature: node.signature, checkpoint: "cp-" + node.id, knownKeys: pathKnown(parent.id) });
       const res: AgentResult = r.result;
       node.execMs = r.ms; node.resultPath = res.resultPath; node.dbDelta = res.dbDelta; node.checkpoint = res.checkpoint;
       addFindings(node, res.findings);
@@ -124,7 +130,9 @@ export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreRes
     }
   }));
 
-  return { nodes, findings: [...unique.values()], pages: rootRes.pages ?? [], rootMs: r0.ms, branchPhaseMs: Date.now() - t1, branchExecSumMs: execSum, branchCreateMs };
+  const hits: Record<string, string[]> = {};
+  for (const [id, ks] of nodeKeys) for (const k of ks) (hits[k] ??= []).push(id);
+  return { nodes, hits, findings: [...unique.values()], pages: rootRes.pages ?? [], rootMs: r0.ms, branchPhaseMs: Date.now() - t1, branchExecSumMs: execSum, branchCreateMs };
 }
 
 /** Full replay path from the app's initial state to this node. */

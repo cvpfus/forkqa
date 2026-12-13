@@ -15,7 +15,7 @@ export interface ReportInput {
   medianBranchMs: number;
   pages: { path: string; status: number }[];
   nodes: TreeNode[];
-  bugs: { finding: Finding; steps: Step[]; branch: string; testFile: string; shotDataUrl: string | null }[];
+  bugs: { finding: Finding; steps: Step[]; branch: string; testFile: string; shotDataUrl: string | null; nodes: string[] }[];
 }
 
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -83,14 +83,14 @@ export function renderHtml(r: ReportInput): string {
     const f = b.finding;
     const obs = observe(f);
     const steps = b.steps.map((s) => `<li>${describeStep(s)}</li>`).join("") + (obs ? `<li>${obs}</li>` : "");
-    return `<article class="bug" data-node="${esc(f.nodeId)}" id="bug-${i + 1}">
+    return `<article class="bug" data-nodes="${esc(b.nodes.join(" "))}" id="bug-${i + 1}">
       <div class="bug-head"><span class="num">#${i + 1}</span>${sev(f.severity)}<span class="kind">${esc(KIND_LABEL[f.kind] ?? f.kind)}</span><span class="where">${esc(f.rawPath ?? f.url ?? "")}</span></div>
       <h3>${esc(f.title)}</h3>
       <p class="detail">${esc(f.detail)}</p>
       <div class="bug-body">
         ${b.shotDataUrl ? `<a class="shot" href="#zoom-${i + 1}"><img src="${b.shotDataUrl}" alt="Screenshot for bug ${i + 1}" loading="lazy"></a><a class="zoom" id="zoom-${i + 1}" href="#bug-${i + 1}"><img src="${b.shotDataUrl}" alt=""></a>` : `<div class="shot none">no screenshot</div>`}
         <div class="repro"><h4>Steps to reproduce</h4><ol>${steps}</ol>
-          <dl><dt>Branch</dt><dd><code>${esc(b.branch)}</code></dd><dt>Regression test</dt><dd><code>tests/${esc(b.testFile)}</code></dd></dl></div>
+          <dl><dt>Branch</dt><dd><code>${esc(b.branch)}</code>${b.nodes.length > 1 ? ` <span class="muted">+ ${b.nodes.length - 1} more branch${b.nodes.length > 2 ? "es" : ""} hit it</span>` : ""}</dd><dt>Regression test</dt><dd><code>tests/${esc(b.testFile)}</code></dd></dl></div>
       </div></article>`;
   }).join("\n");
 
@@ -122,7 +122,7 @@ section h2{margin:0 0 4px;font-size:18px}section .lead{color:var(--muted);margin
 .kind{color:#c7d2fe;background:#1e2850;border:1px solid #2f3d72;padding:2px 10px;border-radius:999px}.where{margin-left:auto;color:var(--muted);font-family:ui-monospace,monospace}
 .bug h3{margin:10px 0 4px;font-size:17px}.detail{color:#c3cde3;margin:0 0 14px;font-size:14px;word-break:break-word}
 .bug-body{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}
-.shot img{width:100%;border-radius:12px;border:1px solid var(--line);display:block;background:#fff}.shot.none{color:var(--muted);border:1px dashed var(--line);border-radius:12px;padding:40px;text-align:center}
+.shot{display:flex;justify-content:center;background:#0e1527;border:1px solid var(--line);border-radius:12px;padding:10px}.shot img{max-width:100%;max-height:420px;border-radius:8px;display:block;background:#fff}.shot.none{color:var(--muted);border:1px dashed var(--line);border-radius:12px;padding:40px;text-align:center}
 .zoom{display:none}.zoom:target{display:grid;place-items:center;position:fixed;inset:0;background:#000c;z-index:9;padding:30px}.zoom:target img{max-width:95vw;max-height:92vh;border-radius:10px}
 .repro h4{margin:0 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}.repro ol{margin:0 0 12px;padding-left:20px}.repro li{margin:4px 0}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0;font-size:13px}dt{color:var(--muted)}dd{margin:0}
@@ -137,9 +137,9 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0;font-size:1
   <div class="stat"><b>${secs(r.totalMs)}</b><span>total wall time</span></div>
   <div class="stat good"><b>${speedup.toFixed(1)}×</b><span>branch phase speedup (${r.mode}, ${r.concurrency} at a time)</span></div>
 </div>
-<section><h2>State tree</h2><p class="lead">Every risky click (submit, delete, checkout) ran on its own writable fork of the disk, with a private copy of the app and its SQLite database. Red nodes found new bugs. Click a node to filter the list.</p>
+<section><h2>State tree</h2><p class="lead">Every risky click (submit, delete, checkout) ran on its own writable fork of the disk, with a private copy of the app and its SQLite database. Red nodes hit a bug their parent state did not have. Click a node to filter the list.</p>
 <div class="tree">${treeSvg(r.nodes)}</div>
-<div class="legend"><span><i style="background:var(--green)"></i>clean</span><span><i style="background:var(--red)"></i>found a new bug</span><span><i style="background:var(--amber)"></i>agent error</span></div></section>
+<div class="legend"><span><i style="background:var(--green)"></i>clean</span><span><i style="background:var(--red)"></i>hit a bug</span><span><i style="background:var(--amber)"></i>agent error</span></div></section>
 <section><h2>Where the time went</h2><p class="lead">The branch phase ran ${r.mode === "parallel" ? `${r.concurrency} sandboxes at a time` : "one sandbox at a time"}. The grey bar is the sum of each branch's own time, which is what running them one by one costs.</p>
 <div class="timing">
   <span>Sandbox setup</span><div class="bar seq" style="width:${Math.max(2, (100 * r.setupMs) / Math.max(r.branchExecSumMs, r.totalMs))}%"></div><span>${secs(r.setupMs)}</span>
@@ -154,7 +154,7 @@ ${bugCards || "<p>No bugs found. 🎉</p>"}</section>
 </div>
 <script>
 const nodes=document.querySelectorAll('.node'),bugs=document.querySelectorAll('.bug'),filter=document.getElementById('filter');
-function show(id){nodes.forEach(n=>n.classList.toggle('sel',n.dataset.node===id));let any=0;bugs.forEach(b=>{const on=!id||b.dataset.node===id;b.hidden=!on;any+=on});filter.hidden=!id;}
+function show(id){nodes.forEach(n=>n.classList.toggle('sel',n.dataset.node===id));let any=0;bugs.forEach(b=>{const on=!id||b.dataset.nodes.split(" ").includes(id);b.hidden=!on;any+=on});filter.hidden=!id;}
 nodes.forEach(n=>n.addEventListener('click',()=>show(n.dataset.node)));document.getElementById('clear').onclick=()=>show(null);
 <\/script></body></html>`;
 }

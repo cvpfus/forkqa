@@ -95,7 +95,7 @@ try {
     }
     const branch = node.branchName ?? `root disk ${node.diskId}`;
     fs.writeFileSync(path.join(outDir, "tests", testFile), specFor(f, steps, branch));
-    return { finding: f, steps: steps.length ? steps : f.rawPath ? [{ op: "goto" as const, path: f.rawPath }] : [], branch, testFile, shotDataUrl };
+    return { nodes: res.hits[f.key] ?? [f.nodeId], finding: f, steps: steps.length ? steps : f.rawPath ? [{ op: "goto" as const, path: f.rawPath }] : [], branch, testFile, shotDataUrl };
   }));
   writeTestsScaffold(path.join(outDir, "tests"));
   const totalMs = Date.now() - t0;
