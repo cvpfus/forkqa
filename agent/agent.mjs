@@ -2,6 +2,7 @@
 // branches) mounted at /mnt/archil. One invocation explores one node of the state tree:
 //   mode "root":   crawl the app, run detectors on every page, list risky actions.
 //   mode "action": replay one risky action on this branch's private copy of the app + DB.
+//   mode "verify": replay a bug and run the repro specs before and after applying a candidate fix.
 // Either way it ends by stopping the app and checkpointing the disk so children can branch.
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
@@ -40,11 +41,12 @@ async function shot(page, label) {
   const file = `${OUT}/${++shotN}-${label.replace(/[^a-z0-9-]/gi, "_").slice(0, 40)}.jpg`;
   try { await page.screenshot({ path: file, type: "jpeg", quality: 72 }); return path.relative(ROOT, file); } catch { return null; }
 }
+const noShots = job.mode === "verify"; // verify only needs the keys, not evidence
 async function report(f, page, highlight) {
   if (seen.has(f.key)) return;
   seen.add(f.key);
   let shotPath = f.shot ?? null;
-  if (page && !f.shot) {
+  if (page && !f.shot && !noShots) {
     if (highlight) await page.evaluate(([sel, href]) => {
       const el = href ? [...document.querySelectorAll("a[href]")].find((a) => a.href === href) : document.querySelector(sel);
       if (el) { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "2px"; el.scrollIntoView({ block: "center" }); window.scrollTo(0, window.scrollY); }
@@ -56,12 +58,15 @@ async function report(f, page, highlight) {
 }
 
 // ---------- app process ----------
-const app = spawn("bash", ["-c", job.start], { cwd: APP, env: { ...process.env, PORT: String(job.port) }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-let appLog = "";
-app.stdout.on("data", (d) => (appLog += d));
-app.stderr.on("data", (d) => (appLog += d));
-let appExited = false;
-app.on("exit", () => (appExited = true));
+let app = null, appLog = "", appExited = true;
+function startApp() {
+  appExited = false;
+  app = spawn("bash", ["-c", job.start], { cwd: APP, env: { ...process.env, PORT: String(job.port) }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  app.stdout.on("data", (d) => (appLog += d));
+  app.stderr.on("data", (d) => (appLog += d));
+  app.on("exit", () => (appExited = true));
+}
+startApp();
 async function waitForApp() {
   for (let i = 0; i < 150; i++) {
     if (appExited) throw new Error("app exited: " + appLog.slice(-800));
@@ -207,6 +212,71 @@ function valueFor(field, variant) {
   if (variant === "xss" && !["email", "number", "range", "tel", "url", "date"].includes(t)) return XSS;
   return valid;
 }
+// ---------- verify (auto-fix) ----------
+const stripAnsi = (s) => String(s ?? "").replace(/\u001b\[[0-9;]*m/g, "");
+async function replay(page, steps) {
+  for (const s of steps) {
+    if (s.op === "goto") await page.goto(BASE + s.path, { waitUntil: "load" });
+    else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
+    else if (s.op === "click") { await page.locator(s.selector).first().click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(150); }
+  }
+}
+function parsePlaywrightJson(j) {
+  const out = {};
+  const walk = (suite, file) => {
+    for (const sp of suite.specs || []) {
+      const r = sp.tests?.[0]?.results?.at(-1);
+      out[path.basename(sp.file || file || "")] = { ok: !!sp.ok, status: r?.status ?? "unknown", error: stripAnsi(r?.error?.message || "").slice(0, 700) };
+    }
+    for (const c of suite.suites || []) walk(c, suite.file || file);
+  };
+  for (const s of j.suites || []) walk(s, s.file);
+  return out;
+}
+function runSpecs(label) {
+  const out = `/tmp/pw-${label}.json`;
+  let stderr = "";
+  try {
+    execSync(`cd ${ROOT}/pw && npx playwright test -c specs/playwright.config.ts --reporter=json`, { env: { ...process.env, BASE_URL: BASE, PLAYWRIGHT_JSON_OUTPUT_NAME: out, CI: "1" }, stdio: "pipe", timeout: 150000 });
+  } catch (e) { stderr = String(e.stderr || ""); }
+  try { return parsePlaywrightJson(JSON.parse(fs.readFileSync(out, "utf8"))); }
+  catch { return { _runner: { ok: false, status: "error", error: stripAnsi(stderr).slice(-700) } }; }
+}
+async function phase(label) {
+  const c = await browser.newContext({ viewport: job.mobile ? MOBILE : DESKTOP });
+  ctx = c; linkStatus.clear(); seen.clear(); pending5xx.length = 0;
+  const p = await c.newPage();
+  watch(p);
+  const from = findings.length;
+  let replayError = null;
+  try { await replay(p, job.steps); } catch (e) { replayError = String(e).split("\n")[0].slice(0, 300); }
+  if (job.mobile) { await p.setViewportSize(MOBILE); await sleep(120); }
+  await p.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  const shotPath = await shot(p, label);
+  try { await analyze(p); } catch {}
+  const keys = findings.slice(from).map((f) => f.key);
+  findings.length = from;
+  await c.close();
+  const specs = runSpecs(label);
+  return { shot: shotPath, keys, specs, replayError, url: p.url() };
+}
+async function runVerify() {
+  const bak = "/tmp/forkqa-dbbak";
+  fs.mkdirSync(bak, { recursive: true });
+  const dbs = findDbs(APP);
+  dbs.forEach((f, i) => fs.copyFileSync(f, `${bak}/${i}`));
+  if (!job.skipBefore) result.before = await phase("before");
+  lap("before");
+  await stopApp();
+  dbs.forEach((f, i) => { fs.copyFileSync(`${bak}/${i}`, f); for (const x of ["-journal", "-wal", "-shm"]) fs.rmSync(f + x, { force: true }); });
+  execSync(`cp -a ${FQ}/fix/files/. ${APP}/`);
+  appLog = "";
+  startApp();
+  await waitForApp();
+  result.after = await phase("after");
+  lap("after");
+}
+
 // ---------- main ----------
 const result = { nodeId: job.nodeId, mode: job.mode, findings, timings };
 let browser;
@@ -216,7 +286,9 @@ try {
   ctx = await browser.newContext({ viewport: DESKTOP, storageState: fs.existsSync(STATE) ? STATE : undefined });
   const page = await ctx.newPage();
   watch(page);
-  if (job.mode === "root") {
+  if (job.mode === "verify") {
+    await runVerify();
+  } else if (job.mode === "root") {
     const queue = [BASE + "/"], visited = new Set(), actions = new Map(), pages = [];
     while (queue.length && pages.length < (job.maxPages || 12)) {
       const u = queue.shift();
@@ -267,8 +339,8 @@ try {
 }
 try { await browser?.close(); } catch {}
 await stopApp();
-result.appLog = appLog.slice(-600);
-try {
+result.appLog = appLog.slice(-1500);
+if (job.checkpoint) try {
   execSync("sync");
   execSync(`archil checkpoints create ${ROOT} ${job.checkpoint}`, { stdio: "pipe" });
   result.checkpoint = job.checkpoint;

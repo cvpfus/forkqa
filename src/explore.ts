@@ -106,7 +106,7 @@ export async function explore(root: Disk, o: ExploreOptions): Promise<ExploreRes
       node.diskId = disk.id;
       const r = await runAgent(disk, { mode: "action", nodeId: node.id, start: o.start, port: o.port, steps: node.steps, variant: node.variant, signature: node.signature, checkpoint: "cp-" + node.id, knownKeys: pathKnown(parent.id) });
       const res: AgentResult = r.result;
-      node.execMs = r.ms; node.resultPath = res.resultPath; node.dbDelta = res.dbDelta; node.checkpoint = res.checkpoint;
+      node.execMs = r.ms; node.appLog = res.appLog; node.resultPath = res.resultPath; node.dbDelta = res.dbDelta; node.checkpoint = res.checkpoint;
       addFindings(node, res.findings);
       if (res.error) { node.status = "error"; node.error = res.error.split("\n")[0]; }
       else node.status = node.newFindings ? "bug" : "clean";

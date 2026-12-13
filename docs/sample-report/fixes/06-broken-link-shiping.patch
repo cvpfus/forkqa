@@ -1,0 +1,12 @@
+diff --git a/server.mjs b/server.mjs
+index c1e00cf..4dbb8f8 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -86,6 +86,7 @@ http.createServer((req, res) => {
+       let m;
+       if (req.method === "GET" && url.pathname === "/") return send(res, 200, home());
+       if (req.method === "GET" && url.pathname === "/about") return send(res, 200, layout("About", "<h1>About us</h1><p>Three friends, one tiny cabin, very warm socks.</p>"));
++      if (req.method === "GET" && url.pathname === "/shiping") return send(res, 200, layout("Shipping", "<h1>Shipping info</h1><p>Orders ship in 2–4 business days. Free shipping over $50.</p>"));
+       if (req.method === "GET" && url.pathname === "/search") {
+         const q = url.searchParams.get("q") || "";
+         const hits = db.prepare("SELECT * FROM products WHERE name LIKE ?").all("%" + q + "%");
