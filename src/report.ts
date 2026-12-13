@@ -30,6 +30,7 @@ const KIND_LABEL: Record<string, string> = {
 export function describeStep(s: Step): string {
   if (s.op === "goto") return `Open <code>${esc(s.path)}</code>`;
   if (s.op === "fill") return s.value === "" ? `Leave <b>${esc(s.field)}</b> empty` : `Type <code>${esc(s.value)}</code> into <b>${esc(s.field)}</b>`;
+  if (s.method === "CLICK") return `Click <b>“${esc(s.label)}”</b> <span class="muted">(button on ${esc(s.action)}, no form)</span>`;
   return `Click <b>“${esc(s.label)}”</b> <span class="muted">(${esc(s.method)} ${esc(s.action)})</span>`;
 }
 
@@ -70,7 +71,8 @@ function treeSvg(nodes: TreeNode[]): string {
     const name = n.id === "root" ? "Crawl (root disk)" : n.label;
     const chip = n.variant && n.variant !== "click" ? ` · ${n.variant}` : "";
     const badge = n.newFindings ? `<tspan class="nbug" dx="6">${n.newFindings} bug${n.newFindings > 1 ? "s" : ""}</tspan>` : "";
-    const tip = `${n.branchName ?? "root disk"} — ${n.status}${n.execMs ? ` in ${secs(n.execMs)}` : ""}${n.resultPath ? ` → ${n.resultPath}` : ""}${n.error ? " — " + n.error : ""}`;
+    const mut = n.mutation ? ` — JS click: ${n.mutation.network.length ? n.mutation.network.join(", ") : n.mutation.dom ? "DOM changed" : "no effect"}` : "";
+    const tip = `${n.branchName ?? "root disk"} — ${n.status}${n.execMs ? ` in ${secs(n.execMs)}` : ""}${n.resultPath ? ` → ${n.resultPath}` : ""}${mut}${n.error ? " — " + n.error : ""}`;
     return `<g class="node" data-node="${n.id}" transform="translate(${p.x},${p.y})"><title>${esc(tip)}</title><circle r="9" fill="${color(n)}"/><circle r="13" class="halo" stroke="${color(n)}"/><text x="18" y="4">${esc(name)}<tspan class="chip">${esc(chip)}</tspan>${badge}</text></g>`;
   }).join("");
   return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Branch tree">${edges}${dots}</svg>`;
@@ -217,6 +219,7 @@ export function specFor(f: Finding, steps: Step[], branch: string): string {
   for (const s of steps) {
     if (s.op === "goto") { formPage = s.path; L.push(`  await page.goto(${q(s.path)});`); }
     else if (s.op === "fill") L.push(`  await page.locator(${q(s.selector)}).first().fill(${q(s.value)});`);
+    else if (s.method === "CLICK") L.push(`  page.on("dialog", (d) => d.accept());`, `  await page.locator(${q(s.selector)}).first().click(); // ${s.label} (JS-only button)`, `  await page.waitForLoadState("networkidle");`);
     else L.push(`  await page.locator(${q(s.selector)}).first().click(); // ${s.label}`, `  await page.waitForLoadState("load");`);
   }
   if (!steps.length && f.rawPath) L.push(`  await page.goto(${q(f.rawPath)});`);
@@ -226,7 +229,9 @@ export function specFor(f: Finding, steps: Step[], branch: string): string {
     case "xss": L.push(`  await expect(page.locator("[data-forkqa-xss]")).toHaveCount(0);`); break;
     case "a11y": L.push(`  const results = await new AxeBuilder({ page }).withRules([${q(f.rule ?? "")}]).analyze();`, `  expect(results.violations.map((v) => v.id)).toEqual([]);`); break;
     case "overflow": L.push(`  await page.setViewportSize({ width: 375, height: 812 });`, `  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);`, `  expect(overflow).toBeLessThanOrEqual(1);`); break;
-    case "broken-link": L.push(`  const res = await page.request.get(${q(f.href ?? "/")});`, `  expect(res.status()).toBeLessThan(400);`); break;
+    case "broken-link":
+      // Read the link as the user sees it, so a fix has to make that link work, not only the URL it used to point at.
+      L.push(`  const href = await page.getByRole("link", { name: ${q(f.linkText ?? "")} }).first().getAttribute("href");`, `  expect(href).toBeTruthy();`, `  const res = await page.request.get(new URL(href!, page.url()).toString());`, `  expect(res.status()).toBeLessThan(400);`); break;
     case "data": L.push(`  // An empty submission should be rejected and keep the user on the form, not be saved.`, `  expect(new URL(page.url()).pathname).toBe(${q(formPage.split("?")[0])});`); break;
     case "http": L.push(`  // A sub-resource failed to load on this page.`, `  const res = await page.request.get(${q(f.rawPath ?? "/")});`, `  expect(res.ok()).toBeTruthy();`); break;
   }

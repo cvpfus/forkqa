@@ -19,7 +19,7 @@ Options:
   --port <n>           port the app listens on; also passed as $PORT (default: 3000)
   --sequential         run branches one at a time (to measure the parallel speedup)
   --concurrency <n>    parallel sandboxes in the branch phase (default: 5)
-  --max-branches <n>   cap on branches (default: 24)
+  --max-branches <n>   cap on branches (default: 32)
   --max-depth <n>      how many risky actions deep to chain (default: 2)
   --max-pages <n>      pages to crawl from / (default: 12)
   --out <dir>          report directory (default: ./forkqa-report)
@@ -38,7 +38,7 @@ const { values, positionals } = parseArgs({
     port: { type: "string", default: "3000" },
     sequential: { type: "boolean", default: false },
     concurrency: { type: "string", default: "5" },
-    "max-branches": { type: "string", default: "24" },
+    "max-branches": { type: "string", default: "32" },
     "max-depth": { type: "string", default: "2" },
     "max-pages": { type: "string", default: "12" },
     out: { type: "string", default: "forkqa-report" },

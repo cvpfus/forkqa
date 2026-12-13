@@ -204,6 +204,44 @@ async function listForms(page) {
   });
 }
 
+// ---------- JS-only actions (buttons / [onclick] / role=button outside a form submit) ----------
+// Heuristic: every visible, enabled click target that is not a real link and not a form submit control
+// is a candidate. We cannot know without clicking whether it mutates state, and clicking on the shared
+// disk would pollute it, so each candidate gets its own branch. The click itself then measures the effect
+// (non-GET request or DOM change); only branches that changed something are explored further.
+const RISKY_LABEL = /delete|remove|destroy|clear|checkout|buy|pay|order|cancel|reset|decrease|increase|minus|plus|add|save|submit|confirm|like|vote|subscribe|empty|archive|[−+]/i;
+const UI_ONLY_LABEL = /^(close|dismiss|menu|toggle|expand|collapse|show|hide|open|more|skip|back|next|prev|previous|search)\b/i;
+async function listJsActions(page) {
+  const pagePath = new URL(page.url()).pathname + new URL(page.url()).search;
+  const found = await page.evaluate(() => {
+    const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+    const out = [];
+    for (const el of document.querySelectorAll("button, [role=button], [onclick], input[type=button]")) {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+      const href = el.getAttribute("href");
+      if (tag === "a" && href && !href.startsWith("#") && !/^javascript:/i.test(href)) continue; // real navigation
+      if (el.closest("form") && ((tag === "button" && type !== "button") || (tag === "input" && type !== "button"))) continue; // form submit
+      if (el.hasAttribute("aria-expanded") || el.hasAttribute("aria-haspopup") || el.getAttribute("role") === "tab") continue; // pure UI toggles
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const label = clean(el.getAttribute("aria-label") || el.textContent || el.value || el.title) || (tag + (el.id ? "#" + el.id : ""));
+      const q = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const selector = el.id ? "#" + CSS.escape(el.id)
+        : el.getAttribute("aria-label") ? tag + '[aria-label="' + q(el.getAttribute("aria-label")) + '"]'
+        : tag + ':text-is("' + q(label) + '")';
+      out.push({ label, selector, tag });
+    }
+    return out;
+  });
+  return found.filter((f) => !UI_ONLY_LABEL.test(f.label) || RISKY_LABEL.test(f.label)).map((f) => ({
+    index: -1, actionAttr: null, action: pagePath, method: "CLICK", label: f.label, fields: [], pagePath,
+    formSel: "", submitSel: f.selector, risky: true, js: true, labelRisky: RISKY_LABEL.test(f.label),
+    signature: `CLICK "${f.label}" @${pagePath.split("?")[0].replace(/\/\d+(?=\/|$)/g, "/:id")}`,
+  }));
+}
+
 function valueFor(field, variant) {
   if (variant === "empty") return "";
   const t = field.type;
@@ -218,7 +256,7 @@ async function replay(page, steps) {
   for (const s of steps) {
     if (s.op === "goto") await page.goto(BASE + s.path, { waitUntil: "load" });
     else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
-    else if (s.op === "click") { await page.locator(s.selector).first().click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(150); }
+    else if (s.op === "click") { await page.locator(s.selector).first().click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(s.method === "CLICK" ? 600 : 150); await page.waitForLoadState("load").catch(() => {}); }
   }
 }
 function parsePlaywrightJson(j) {
@@ -246,6 +284,7 @@ async function phase(label) {
   const c = await browser.newContext({ viewport: job.mobile ? MOBILE : DESKTOP });
   ctx = c; linkStatus.clear(); seen.clear(); pending5xx.length = 0;
   const p = await c.newPage();
+  p.on("dialog", (d) => d.accept().catch(() => {}));
   watch(p);
   const from = findings.length;
   let replayError = null;
@@ -286,6 +325,11 @@ try {
   ctx = await browser.newContext({ viewport: DESKTOP, storageState: fs.existsSync(STATE) ? STATE : undefined });
   const page = await ctx.newPage();
   watch(page);
+  page.on("dialog", (d) => d.accept().catch(() => {}));
+  const mutations = [];
+  page.on("request", (r) => { if (!["GET", "HEAD", "OPTIONS"].includes(r.method())) mutations.push(`${r.method()} ${norm(r.url())}`); });
+  const domSig = () => page.evaluate(() => (document.body ? document.body.innerHTML.length + ":" + document.body.innerText.length : "")).catch(() => "");
+  let domBefore = null, domAfter = null, lastClickJs = false;
   if (job.mode === "verify") {
     await runVerify();
   } else if (job.mode === "root") {
@@ -302,6 +346,7 @@ try {
         if (f.risky) { if (!actions.has(f.signature)) actions.set(f.signature, f); }
         else { const q = new URLSearchParams(); for (const fl of f.fields) q.set(fl.name, fl.type === "hidden" ? fl.value : valueFor(fl, "valid")); queue.push(BASE + f.action + "?" + q); }
       }
+      for (const j of await listJsActions(page)) if (!actions.has(j.signature)) actions.set(j.signature, j);
     }
     result.pages = pages;
     result.actions = [...actions.values()];
@@ -318,7 +363,9 @@ try {
         await target.evaluate((el) => { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "3px"; }).catch(() => {});
         preClickShot = await shot(page, "before-click");
         await target.evaluate((el) => { el.style.outline = ""; }).catch(() => {});
-        await target.click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(150); }
+        lastClickJs = s.method === "CLICK"; mutations.length = 0; domBefore = await domSig();
+        await target.click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(lastClickJs ? 600 : 150);
+        await page.waitForLoadState("load").catch(() => {}); domAfter = await domSig(); }
     }
     lap("acted");
     const after = dbCounts();
@@ -328,8 +375,12 @@ try {
       await report({ kind: "data", severity: "high", title: `Empty "${inActionLabel}" submission was saved`, detail: `Submitting the form with every field empty still wrote to the database: ${grew.map((k) => `${k} +${after[k] - (before[k] ?? 0)} row`).join(", ")}. New row: ${JSON.stringify(lastRow(grew[0]))}`, key: `data|empty|${job.signature}`, table: grew[0] }, page);
     await analyze(page);
     result.resultPath = new URL(page.url()).pathname;
+    if (lastClickJs) {
+      const net = [...new Set(mutations)];
+      result.mutation = { network: net, dom: domBefore !== domAfter, any: net.length > 0 || domBefore !== domAfter };
+    }
     // A page rendered straight from a POST (no redirect) can't be reopened with GET, so don't plan children from it.
-    result.actions = lastDoc.method === "GET" ? (await listForms(page)).filter((f) => f.risky) : [];
+    result.actions = lastDoc.method === "GET" ? [...(await listForms(page)).filter((f) => f.risky), ...(await listJsActions(page))] : [];
     inActionLabel = null;
   }
   await ctx.storageState({ path: STATE }).catch(() => {});
