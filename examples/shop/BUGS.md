@@ -8,7 +8,7 @@ The demo shop has exactly 7 planted bugs. ForkQA should find each one without se
 | 2 | Removing a cart item crashes with a 500 (the handler re-reads the row it just deleted) | `POST /cart/delete/:id`, needs an item in the cart first | HTTP 5xx after an action |
 | 3 | The search box has no label | `/` | axe-core `label` (critical) |
 | 4 | The review author name is rendered without escaping (stored XSS) | `/product/:id` review form | XSS probe rendered as live HTML |
-| 5 | The footer link "Shipping info" points to `/shiping` (typo) and 404s | every page footer | Broken link |
+| 5 | The footer link "Shipping info" points to `/shiping` (a typo for the existing `/shipping` page) and 404s | every page footer | Broken link |
 | 6 | An empty quantity is accepted and stored as a 0-quantity cart line | `POST /cart/add/:id` | Data integrity: an empty submit persisted a row |
 | 7 | The "−" quantity button on a cart row (a JS-only `<button>`, no form) calls `POST /api/cart/:id/qty`; decrementing the last unit deletes the row and then reads it back, which crashes with a 500 | `/cart`, needs an item in the cart; the click is a `fetch`, not a form submit | HTTP 5xx after a non-form click (needs the JS-action branching) |
 
