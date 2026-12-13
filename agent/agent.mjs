@@ -47,7 +47,7 @@ async function report(f, page, highlight) {
   if (page && !f.shot) {
     if (highlight) await page.evaluate(([sel, href]) => {
       const el = href ? [...document.querySelectorAll("a[href]")].find((a) => a.href === href) : document.querySelector(sel);
-      if (el) { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "2px"; el.scrollIntoView({ block: "center", inline: "nearest" }); }
+      if (el) { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "2px"; el.scrollIntoView({ block: "center" }); window.scrollTo(0, window.scrollY); }
     }, highlight).catch(() => {});
     shotPath = await shot(page, f.kind);
     if (highlight) await page.evaluate(() => document.querySelectorAll("[style*=outline]").forEach((e) => { e.style.outline = ""; })).catch(() => {});
