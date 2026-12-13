@@ -1,0 +1,279 @@
+// ForkQA sandbox agent. Runs inside an Archil sandbox with the run disk (or one of its
+// branches) mounted at /mnt/archil. One invocation explores one node of the state tree:
+//   mode "root":   crawl the app, run detectors on every page, list risky actions.
+//   mode "action": replay one risky action on this branch's private copy of the app + DB.
+// Either way it ends by stopping the app and checkpointing the disk so children can branch.
+import { spawn, execSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const ROOT = "/mnt/archil";
+const PW = ROOT + "/pw/node_modules";
+const { chromium } = await import(PW + "/playwright/index.mjs");
+const axeSource = fs.readFileSync(PW + "/axe-core/axe.min.js", "utf8");
+
+const job = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
+const APP = ROOT + "/app";
+const FQ = ROOT + "/forkqa";
+const OUT = `${FQ}/out/${job.nodeId}`;
+const STATE = FQ + "/storage-state.json";
+const BASE = `http://localhost:${job.port}`;
+const XSS_ATTR = "data-forkqa-xss";
+const XSS = `<b ${XSS_ATTR}>forkqa</b>`;
+const DESKTOP = { width: 1280, height: 800 };
+const MOBILE = { width: 375, height: 812 };
+fs.mkdirSync(OUT, { recursive: true });
+
+const t0 = Date.now();
+const timings = {};
+const lap = (k) => (timings[k] = Date.now() - t0);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const norm = (u) => { const x = new URL(u, BASE); return x.pathname.replace(/\/\d+(?=\/|$)/g, "/:id"); };
+const sigOf = (f) => `${f.method} ${f.action.replace(/\/\d+(?=\/|$)/g, "/:id")} "${f.label}"`;
+
+// ---------- findings ----------
+const findings = [];
+const seen = new Set(job.knownKeys || []);
+let shotN = 0;
+async function shot(page, label) {
+  const file = `${OUT}/${++shotN}-${label.replace(/[^a-z0-9-]/gi, "_").slice(0, 40)}.jpg`;
+  try { await page.screenshot({ path: file, type: "jpeg", quality: 72 }); return path.relative(ROOT, file); } catch { return null; }
+}
+async function report(f, page, highlight) {
+  if (seen.has(f.key)) return;
+  seen.add(f.key);
+  let shotPath = f.shot ?? null;
+  if (page && !f.shot) {
+    if (highlight) await page.evaluate(([sel, href]) => {
+      const el = href ? [...document.querySelectorAll("a[href]")].find((a) => a.href === href) : document.querySelector(sel);
+      if (el) { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "2px"; el.scrollIntoView({ block: "center", inline: "nearest" }); }
+    }, highlight).catch(() => {});
+    shotPath = await shot(page, f.kind);
+    if (highlight) await page.evaluate(() => document.querySelectorAll("[style*=outline]").forEach((e) => { e.style.outline = ""; })).catch(() => {});
+  }
+  findings.push({ nodeId: job.nodeId, at: Date.now() - t0, url: page ? norm(page.url()) : undefined, rawPath: page ? new URL(page.url()).pathname + new URL(page.url()).search : undefined, ...f, shot: shotPath });
+}
+
+// ---------- app process ----------
+const app = spawn("bash", ["-c", job.start], { cwd: APP, env: { ...process.env, PORT: String(job.port) }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+let appLog = "";
+app.stdout.on("data", (d) => (appLog += d));
+app.stderr.on("data", (d) => (appLog += d));
+let appExited = false;
+app.on("exit", () => (appExited = true));
+async function waitForApp() {
+  for (let i = 0; i < 150; i++) {
+    if (appExited) throw new Error("app exited: " + appLog.slice(-800));
+    try { await fetch(BASE + "/"); return; } catch {}
+    await sleep(200);
+  }
+  throw new Error("app did not answer on " + BASE + ": " + appLog.slice(-800));
+}
+async function stopApp() {
+  try { process.kill(-app.pid, "SIGTERM"); } catch {}
+  for (let i = 0; i < 30 && !appExited; i++) await sleep(100);
+  if (!appExited) try { process.kill(-app.pid, "SIGKILL"); } catch {}
+}
+
+// ---------- sqlite snapshot (data-integrity detector) ----------
+function findDbs(dir, depth = 0, out = []) {
+  if (depth > 3) return out;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === "node_modules" || e.name.startsWith(".")) continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) findDbs(p, depth + 1, out);
+    else if (/\.(db|sqlite3?)$/i.test(e.name)) out.push(p);
+  }
+  return out;
+}
+function dbCounts() {
+  const counts = {};
+  for (const file of findDbs(APP)) {
+    try {
+      const db = new DatabaseSync(file, { readOnly: true });
+      for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())
+        counts[`${path.relative(APP, file)}:${name}`] = db.prepare(`SELECT count(*) c FROM "${name}"`).get().c;
+      db.close();
+    } catch {}
+  }
+  return counts;
+}
+function lastRow(key) {
+  const [file, table] = key.split(":");
+  try { const db = new DatabaseSync(path.join(APP, file), { readOnly: true }); const r = db.prepare(`SELECT * FROM "${table}" ORDER BY rowid DESC LIMIT 1`).get(); db.close(); return r; } catch { return null; }
+}
+
+// ---------- detectors ----------
+let ctx;
+const linkStatus = new Map();
+let inActionLabel = null;
+function watch(page) {
+  page.on("console", (m) => { if (m.type() === "error" && !/^Failed to load resource/.test(m.text())) report({ kind: "console", severity: "medium", title: "Console error", detail: m.text().slice(0, 300), key: `console|${norm(page.url())}|${m.text().slice(0, 80)}` }, null); });
+  page.on("pageerror", (e) => report({ kind: "exception", severity: "high", title: "Uncaught JavaScript exception", detail: String(e).slice(0, 300), key: `exception|${norm(page.url())}|${String(e).slice(0, 80)}` }, null));
+  page.on("response", (r) => {
+    const s = r.status(), req = r.request();
+    if (req.resourceType() === "document" && req.frame() === page.mainFrame()) { lastDoc = { status: s, method: req.method() }; }
+    if (s >= 500) pending5xx.push({ status: s, method: req.method(), path: norm(r.url()), raw: new URL(r.url()).pathname });
+    else if (s >= 400 && req.method() === "GET" && req.resourceType() !== "document")
+      report({ kind: "http", severity: "medium", title: `Asset failed to load (${s})`, detail: `GET ${new URL(r.url()).pathname} returned ${s}`, key: `http|${norm(r.url())}` }, null);
+  });
+}
+const pending5xx = [];
+let preClickShot = null; // screenshot of the control we are about to click, used for server errors
+let lastDoc = { status: 200, method: "GET" };
+async function flush5xx(page) {
+  while (pending5xx.length) {
+    const e = pending5xx.shift();
+    await report({ kind: "server-error", severity: "high", title: `Server error ${e.status}${inActionLabel ? ` after clicking "${inActionLabel}"` : ""}`, detail: `${e.method} ${e.raw} returned HTTP ${e.status}.`, key: `5xx|${e.method} ${e.path}`, status: e.status, method: e.method, reqPath: e.path, shot: preClickShot ?? undefined }, page);
+  }
+}
+
+async function analyze(page) {
+  await flush5xx(page);
+  // stored / reflected XSS probe rendered as a live element
+  if (await page.locator(`[${XSS_ATTR}]`).count())
+    await report({ kind: "xss", severity: "high", title: "User input rendered as live HTML (XSS)", detail: `The probe ${XSS} came back as a real element on ${norm(page.url())} instead of escaped text.`, key: `xss|${norm(page.url())}` }, page, [`[${XSS_ATTR}]`]);
+  // axe-core, serious + critical only (skipped on error pages: a bare 500 body is not a design problem)
+  if (lastDoc.status < 400) try {
+    await page.addScriptTag({ content: axeSource });
+    const res = await page.evaluate(() => window.axe.run(document, { resultTypes: ["violations"] }));
+    for (const v of res.violations.filter((v) => v.impact === "serious" || v.impact === "critical")) {
+      const target = v.nodes[0]?.target?.join(" ");
+      await report({ kind: "a11y", severity: v.impact === "critical" ? "high" : "medium", title: `Accessibility: ${v.help}`, detail: `axe rule "${v.id}" (${v.impact}) fails on ${v.nodes.length} element(s): ${v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join(", ")}`, rule: v.id, target, key: `a11y|${v.id}|${norm(page.url())}` }, page, [target]);
+    }
+  } catch (e) { /* axe can fail on odd pages; not fatal */ }
+  // horizontal overflow at a phone viewport
+  await page.setViewportSize(MOBILE);
+  await sleep(120);
+  const ov = await page.evaluate(() => {
+    const vw = document.documentElement.clientWidth, sw = document.documentElement.scrollWidth;
+    if (sw <= vw + 1) return null;
+    const desc = (el) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + [...el.classList].map((c) => "." + c).join("");
+    let culprit = null;
+    for (const el of document.body.querySelectorAll("*")) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.right > vw + 1 && (!el.parentElement || el.parentElement.getBoundingClientRect().right <= vw + 1)) { culprit = el; break; }
+    }
+    const hidden = [...document.querySelectorAll("button, a, input[type=submit]")].filter((el) => { const r = el.getBoundingClientRect(); return r.width && r.right > vw + 1; }).map((el) => (el.textContent || el.value || "").trim()).filter(Boolean).slice(0, 4);
+    return { vw, sw, culprit: culprit ? desc(culprit) : null, hidden };
+  });
+  if (ov) await report({ kind: "overflow", severity: ov.hidden.length ? "high" : "medium", title: ov.hidden.length ? `Mobile: "${ov.hidden[0]}" is pushed off-screen at 375px` : "Mobile: page scrolls sideways at 375px", detail: `Content is ${ov.sw}px wide in a ${ov.vw}px viewport${ov.culprit ? `; first overflowing element: ${ov.culprit}` : ""}${ov.hidden.length ? `; clipped controls: ${ov.hidden.join(", ")}` : ""}.`, viewport: MOBILE, target: ov.culprit, key: `overflow|${norm(page.url())}` }, page, ov.culprit ? [ov.culprit] : null);
+  await page.setViewportSize(DESKTOP);
+  // broken links (same origin)
+  const anchors = await page.$$eval("a[href]", (as) => as.map((a) => ({ href: a.href, text: (a.textContent || "").trim().slice(0, 60) })));
+  const ok = [];
+  for (const { href, text } of anchors) {
+    const u = new URL(href);
+    if (u.origin !== new URL(BASE).origin) continue;
+    u.hash = "";
+    if (!linkStatus.has(u.href)) { let s = 0; try { s = (await ctx.request.get(u.href)).status(); } catch {} linkStatus.set(u.href, s); }
+    const s = linkStatus.get(u.href);
+    if (s === 0 || s >= 400) await report({ kind: "broken-link", severity: "medium", title: `Broken link: "${text}" → ${u.pathname} (${s || "no response"})`, detail: `The link "${text}" on ${norm(page.url())} points to ${u.pathname}, which returns ${s || "no response"}.`, href: u.pathname, linkText: text, status: s, key: `broken-link|${u.pathname}` }, page, [null, u.href]);
+    else ok.push(u.href);
+  }
+  return ok;
+}
+
+async function listForms(page) {
+  const forms = await page.$$eval("form", (fs) => fs.map((f, index) => {
+    const actionAttr = f.getAttribute("action");
+    const btn = f.querySelector("button:not([type=button]), input[type=submit]");
+    return {
+      index, actionAttr,
+      action: new URL(actionAttr || location.href, location.href).pathname,
+      method: (f.getAttribute("method") || "GET").toUpperCase(),
+      label: ((btn && (btn.textContent || btn.value)) || "Submit").trim(),
+      fields: [...f.querySelectorAll("input, textarea, select")].filter((e) => e.name && !["submit", "button", "image", "reset"].includes(e.type)).map((e) => ({ name: e.name, tag: e.tagName.toLowerCase(), type: (e.type || "").toLowerCase(), value: e.value })),
+    };
+  }));
+  const pagePath = new URL(page.url()).pathname + new URL(page.url()).search;
+  return forms.map((f) => {
+    const unique = f.actionAttr !== null && forms.filter((g) => g.actionAttr === f.actionAttr).length === 1;
+    let formSel = unique ? `form[action="${f.actionAttr}"]` : `form >> nth=${f.index}`;
+    // Ids in the action (e.g. /cart/delete/7) change between runs; match on the stable prefix/suffix instead.
+    const idm = unique && f.actionAttr.match(/^(.*?\/)\d+(\/.*)?$/);
+    if (idm) formSel = `form[action^="${idm[1]}"]${idm[2] ? `[action$="${idm[2]}"]` : ""}`;
+    const risky = f.method !== "GET" || /delete|remove|destroy|clear|checkout|buy|pay|order|cancel|reset/i.test(f.label);
+    return { ...f, pagePath, formSel, submitSel: `${formSel} >> button:not([type=button]), input[type=submit] >> nth=0`, risky, signature: sigOf(f) };
+  });
+}
+
+function valueFor(field, variant) {
+  if (variant === "empty") return "";
+  const t = field.type;
+  const valid = t === "email" ? "qa@forkqa.dev" : t === "number" || t === "range" ? "1" : t === "tel" ? "5550100" : t === "url" ? "https://example.com" : t === "date" ? "2026-12-24"
+    : /name/i.test(field.name) ? "Ava Tester" : field.tag === "textarea" ? "Lovely product, would buy again." : "forkqa test";
+  if (variant === "xss" && !["email", "number", "range", "tel", "url", "date"].includes(t)) return XSS;
+  return valid;
+}
+// ---------- main ----------
+const result = { nodeId: job.nodeId, mode: job.mode, findings, timings };
+let browser;
+try {
+  await waitForApp(); lap("appReady");
+  browser = await chromium.launch(); lap("browserReady");
+  ctx = await browser.newContext({ viewport: DESKTOP, storageState: fs.existsSync(STATE) ? STATE : undefined });
+  const page = await ctx.newPage();
+  watch(page);
+  if (job.mode === "root") {
+    const queue = [BASE + "/"], visited = new Set(), actions = new Map(), pages = [];
+    while (queue.length && pages.length < (job.maxPages || 12)) {
+      const u = queue.shift();
+      const key = norm(u) + (new URL(u).search ? "?q" : "");
+      if (visited.has(key)) continue;
+      visited.add(key);
+      const resp = await page.goto(u, { waitUntil: "load" }).catch(() => null);
+      pages.push({ path: new URL(u).pathname + new URL(u).search, status: resp?.status() ?? 0 });
+      for (const l of await analyze(page)) queue.push(l);
+      for (const f of await listForms(page)) {
+        if (f.risky) { if (!actions.has(f.signature)) actions.set(f.signature, f); }
+        else { const q = new URLSearchParams(); for (const fl of f.fields) q.set(fl.name, fl.type === "hidden" ? fl.value : valueFor(fl, "valid")); queue.push(BASE + f.action + "?" + q); }
+      }
+    }
+    result.pages = pages;
+    result.actions = [...actions.values()];
+    lap("crawled");
+  } else {
+    const before = dbCounts();
+    const steps = job.steps;
+    for (const s of steps) {
+      if (s.op === "goto") await page.goto(BASE + s.path, { waitUntil: "load" });
+      else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
+      else if (s.op === "click") {
+        inActionLabel = s.label;
+        const target = page.locator(s.selector).first();
+        await target.evaluate((el) => { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "3px"; }).catch(() => {});
+        preClickShot = await shot(page, "before-click");
+        await target.evaluate((el) => { el.style.outline = ""; }).catch(() => {});
+        await target.click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(150); }
+    }
+    lap("acted");
+    const after = dbCounts();
+    const grew = Object.keys(after).filter((k) => after[k] > (before[k] ?? 0));
+    result.dbDelta = Object.fromEntries(Object.keys(after).filter((k) => after[k] !== before[k]).map((k) => [k, after[k] - (before[k] ?? 0)]));
+    if (job.variant === "empty" && grew.length)
+      await report({ kind: "data", severity: "high", title: `Empty "${inActionLabel}" submission was saved`, detail: `Submitting the form with every field empty still wrote to the database: ${grew.map((k) => `${k} +${after[k] - (before[k] ?? 0)} row`).join(", ")}. New row: ${JSON.stringify(lastRow(grew[0]))}`, key: `data|empty|${job.signature}`, table: grew[0] }, page);
+    await analyze(page);
+    result.resultPath = new URL(page.url()).pathname;
+    // A page rendered straight from a POST (no redirect) can't be reopened with GET, so don't plan children from it.
+    result.actions = lastDoc.method === "GET" ? (await listForms(page)).filter((f) => f.risky) : [];
+    inActionLabel = null;
+  }
+  await ctx.storageState({ path: STATE }).catch(() => {});
+  lap("analyzed");
+} catch (e) {
+  result.error = String(e?.stack || e).slice(0, 1500);
+}
+try { await browser?.close(); } catch {}
+await stopApp();
+result.appLog = appLog.slice(-600);
+try {
+  execSync("sync");
+  execSync(`archil checkpoints create ${ROOT} ${job.checkpoint}`, { stdio: "pipe" });
+  result.checkpoint = job.checkpoint;
+} catch (e) { result.checkpointError = String(e.stderr || e).slice(0, 400); }
+lap("done");
+fs.writeFileSync(OUT + "/result.json", JSON.stringify(result));
+console.log("FORKQA_RESULT " + JSON.stringify(result));
+process.exit(0);

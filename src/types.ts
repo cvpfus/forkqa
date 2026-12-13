@@ -1,0 +1,71 @@
+// Shapes shared between the host CLI and the sandbox agent (agent/agent.mjs).
+export type Step =
+  | { op: "goto"; path: string }
+  | { op: "fill"; selector: string; field: string; value: string }
+  | { op: "click"; selector: string; label: string; method: string; action: string };
+
+export type Variant = "valid" | "empty" | "xss" | "click";
+
+export type FindingKind = "server-error" | "xss" | "a11y" | "overflow" | "broken-link" | "data" | "console" | "exception" | "http";
+
+export interface Finding {
+  key: string;
+  kind: FindingKind;
+  severity: "high" | "medium";
+  title: string;
+  detail: string;
+  nodeId: string;
+  url?: string;
+  rawPath?: string;
+  shot: string | null;
+  rule?: string;
+  target?: string;
+  href?: string;
+  method?: string;
+  reqPath?: string;
+}
+
+export interface FormAction {
+  signature: string;
+  pagePath: string;
+  formSel: string;
+  submitSel: string;
+  label: string;
+  method: string;
+  action: string;
+  fields: { name: string; tag: string; type: string; value: string }[];
+}
+
+export interface AgentResult {
+  nodeId: string;
+  findings: Finding[];
+  timings: Record<string, number>;
+  actions?: (FormAction & { steps?: Step[] })[];
+  pages?: { path: string; status: number }[];
+  resultPath?: string;
+  dbDelta?: Record<string, number>;
+  checkpoint?: string;
+  checkpointError?: string;
+  error?: string;
+  appLog?: string;
+}
+
+export interface TreeNode {
+  id: string;
+  parentId: string | null;
+  depth: number;
+  label: string;
+  variant?: Variant;
+  signature?: string;
+  steps: Step[];
+  branchName: string | null;
+  diskId: string;
+  checkpoint?: string;
+  status: "pending" | "running" | "clean" | "bug" | "error";
+  newFindings: number;
+  execMs?: number;
+  branchMs?: number;
+  resultPath?: string;
+  dbDelta?: Record<string, number>;
+  error?: string;
+}
