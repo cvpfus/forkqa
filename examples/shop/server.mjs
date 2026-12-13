@@ -12,9 +12,9 @@ db.exec(`
 `);
 if (db.prepare("SELECT count(*) c FROM products").get().c === 0) {
   const ins = db.prepare("INSERT INTO products(name,price,emoji,blurb) VALUES (?,?,?,?)");
-  ins.run("Cocoa Mug", 18, "☕", "A hefty stoneware mug for winter mornings.");
-  ins.run("Wool Socks", 12, "🧦", "Merino socks that survive a whole ski week.");
-  ins.run("Pine Candle", 24, "🕯️", "Smells like a forest after snow.");
+  ins.run("Cocoa Mug", 18, "#92400e", "A hefty stoneware mug for winter mornings.");
+  ins.run("Wool Socks", 12, "#1d4ed8", "Merino socks that survive a whole ski week.");
+  ins.run("Pine Candle", 24, "#15803d", "Smells like a forest after snow.");
   db.prepare("INSERT INTO reviews(product_id,name,body) VALUES (1,'Dana','Keeps my cocoa hot.')").run();
 }
 
@@ -29,7 +29,7 @@ const css = `
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px}
   .card{background:#fff;border-radius:12px;padding:16px;box-shadow:0 1px 3px #0002}
   .card a{color:#14532d;font-weight:600}
-  .emoji{font-size:48px} .price{color:#14532d;font-weight:700}
+  .emoji{width:56px;height:56px;border-radius:14px;display:grid;place-items:center;color:#fff;font-size:26px;font-weight:800;margin-bottom:8px} .price{color:#14532d;font-weight:700}
   button{background:#14532d;color:#fff;border:0;border-radius:8px;padding:10px 16px;font-size:15px;cursor:pointer}
   button.ghost{background:#7f1d1d}
   input,textarea{font:inherit;padding:8px;border:1px solid #6b7280;border-radius:6px}
@@ -43,7 +43,7 @@ const css = `
 
 function layout(title, body) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Pinewood Shop</title><style>${css}</style></head>
-<body><header><a class="logo" href="/">🌲 Pinewood</a><a href="/">Shop</a><a href="/cart">Cart</a></header><main>${body}</main>
+<body><header><a class="logo" href="/">Pinewood</a><a href="/">Shop</a><a href="/cart">Cart</a></header><main>${body}</main>
 <footer><a href="/about">About us</a><a href="/shiping">Shipping info</a></footer></body></html>`;
 }
 
@@ -51,14 +51,14 @@ function home() {
   const products = db.prepare("SELECT * FROM products").all();
   return layout("Shop", `<h1>Winter essentials</h1>
   <form method="GET" action="/search" style="margin-bottom:16px"><input type="search" name="q"> <button>Search</button></form>
-  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true">${p.emoji}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p></div>`).join("")}</div>`);
+  <div class="grid">${products.map((p) => `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><a href="/product/${p.id}">${esc(p.name)}</a><p class="price">${money(p.price)}</p></div>`).join("")}</div>`);
 }
 
 function product(id, error = "") {
   const p = db.prepare("SELECT * FROM products WHERE id=?").get(id);
   if (!p) return null;
   const reviews = db.prepare("SELECT * FROM reviews WHERE product_id=? ORDER BY id").all(id);
-  return layout(p.name, `<div class="card"><div class="emoji" aria-hidden="true">${p.emoji}</div><h1>${esc(p.name)}</h1><p>${esc(p.blurb)}</p><p class="price">${money(p.price)}</p>
+  return layout(p.name, `<div class="card"><div class="emoji" aria-hidden="true" style="background:${p.emoji}">${esc(p.name[0])}</div><h1>${esc(p.name)}</h1><p>${esc(p.blurb)}</p><p class="price">${money(p.price)}</p>
   <form method="POST" action="/cart/add/${p.id}"><label for="qty">Quantity</label><input id="qty" type="number" name="qty" value="1"> <button>Add to cart</button></form></div>
   <h2>Reviews</h2>${reviews.map((r) => `<div class="review"><strong>${r.name}</strong>: ${esc(r.body)}</div>`).join("")}
   ${error ? `<p role="alert" style="color:#7f1d1d">${esc(error)}</p>` : ""}
@@ -121,7 +121,7 @@ http.createServer((req, res) => {
         const total = items.reduce((s, i) => s + i.qty * i.price, 0);
         db.prepare("INSERT INTO orders(total,created_at) VALUES (?,datetime('now'))").run(total);
         db.exec("DELETE FROM cart_items");
-        return send(res, 200, layout("Thanks", `<h1>Thank you! 🎄</h1><p>Your order of ${money(total)} is on its way.</p>`));
+        return send(res, 200, layout("Thanks", `<h1>Thank you!</h1><p>Your order of ${money(total)} is on its way.</p>`));
       }
       send(res, 404, layout("Not found", "<h1>Page not found</h1>"));
     } catch (e) {
