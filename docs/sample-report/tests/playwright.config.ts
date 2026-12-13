@@ -1,0 +1,6 @@
+import { defineConfig } from "@playwright/test";
+export default defineConfig({
+  testDir: ".",
+  workers: 1, // tests share one app; run them against a fresh copy (e.g. a new Archil branch) for clean state
+  use: { baseURL: process.env.BASE_URL ?? "http://localhost:3000" },
+});
