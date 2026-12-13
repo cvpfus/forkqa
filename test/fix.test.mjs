@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { applyEdits, makePatch, judge, buildPrompt, readAppSources, safeRelPath, pool } from "../dist/fix.js";
+import { applyEdits, makePatch, judge, buildPrompt, readAppSources, safeRelPath, pool, guardEdits, changedLines, SYSTEM_PROMPT } from "../dist/fix.js";
+import { shouldExpand } from "../dist/explore.js";
+import { specFor, describeStep } from "../dist/report.js";
 import { parseFixAnswer, stubChat } from "../dist/llm.js";
 import { renderHtml, diffHtml } from "../dist/report.js";
 
@@ -97,4 +99,65 @@ test("report renders a Fixes section with diff, before/after and the auto-fixed 
   assert.match(html, /✓ auto-fixed/);
   assert.match(html, /1\/1 repro tests pass/);
   assert.match(diffHtml("+<b>"), /class="add">\+&lt;b&gt;/);
+});
+
+const shopFiles = () => new Map([["server.mjs", [
+  "      if (req.method === \"GET\" && url.pathname === \"/about\") return send(res, 200, about());",
+  "<footer><a href=\"/about\">About us</a><a href=\"/shiping\">Shipping info</a></footer>",
+].join("\n")]]);
+const linkBug = { finding: { kind: "broken-link", href: "/shiping" } };
+
+test("guard rejects the overfit fix: a new route that makes the broken URL resolve", () => {
+  const orig = shopFiles();
+  const next = new Map([["server.mjs", orig.get("server.mjs") + "\n      if (req.method === \"GET\" && url.pathname === \"/shiping\") return send(res, 200, shipping());"]]);
+  const reasons = guardEdits(linkBug, orig, next, ["server.mjs"]);
+  assert.ok(reasons.some((r) => /adds a route/.test(r)), reasons.join("|"));
+  assert.ok(reasons.some((r) => /still referenced unchanged/.test(r)));
+});
+
+test("guard accepts the root-cause fix: correcting the href", () => {
+  const orig = shopFiles();
+  const next = new Map([["server.mjs", orig.get("server.mjs").replace("/shiping", "/shipping")]]);
+  assert.deepEqual(guardEdits(linkBug, orig, next, ["server.mjs"]), []);
+});
+
+test("guard rejects new route files and routes added for non-link bugs, but not ordinary edits", () => {
+  const orig = new Map([["server.mjs", "const a = 1;\nhandle();\n"]]);
+  const withFile = new Map([...orig, ["pages/shipping.js", "export default 1;"]]);
+  assert.ok(guardEdits({ finding: { kind: "server-error" } }, orig, withFile, ["pages/shipping.js"]).some((r) => /new page or route/.test(r)));
+  const withRoute = new Map([["server.mjs", orig.get("server.mjs") + "app.get('/health', h);\n"]]);
+  assert.ok(guardEdits({ finding: { kind: "server-error" } }, orig, withRoute, ["server.mjs"]).length > 0);
+  const plain = new Map([["server.mjs", "const a = 2;\nhandle();\nif (!row) return fail(res);\n"]]);
+  assert.deepEqual(guardEdits({ finding: { kind: "server-error" } }, orig, plain, ["server.mjs"]), []);
+  assert.deepEqual(changedLines("a\nb\nb\n", "a\nb\nc\n"), { added: ["c"], removed: ["b"] });
+});
+
+test("system prompt forbids adding routes and points broken links at their href", () => {
+  assert.match(SYSTEM_PROMPT, /Never add a new route/);
+  assert.match(SYSTEM_PROMPT, /change the link's href/);
+});
+
+test("shouldExpand: a JS click that changed nothing is not expanded, anything else is", () => {
+  const js = { steps: [{ op: "click", selector: "b", label: "x", method: "CLICK", action: "/" }] };
+  const form = { steps: [{ op: "click", selector: "b", label: "x", method: "POST", action: "/a" }] };
+  assert.equal(shouldExpand(js, { network: [], dom: false, any: false }), false);
+  assert.equal(shouldExpand(js, { network: ["POST /api/x"], dom: false, any: true }), true);
+  assert.equal(shouldExpand(js, { network: [], dom: true, any: true }), true);
+  assert.equal(shouldExpand(js, undefined), true);
+  assert.equal(shouldExpand(form, { network: [], dom: false, any: false }), true);
+});
+
+test("JS-only click steps render in the report and in the generated spec", () => {
+  const step = { op: "click", selector: 'button[aria-label="Decrease quantity of Cocoa Mug"]', label: "Decrease quantity of Cocoa Mug", method: "CLICK", action: "/cart" };
+  assert.match(describeStep(step), /no form/);
+  const spec = specFor({ key: "k", kind: "server-error", severity: "high", title: "500", detail: "d", nodeId: "n", shot: null }, [{ op: "goto", path: "/cart" }, step], "n1");
+  assert.match(spec, /networkidle/);
+  assert.match(spec, /page\.on\("dialog"/);
+  assert.match(spec, /expect\(serverErrors\)\.toEqual\(\[\]\)/);
+});
+
+test("broken-link spec reads the link's href from the page", () => {
+  const spec = specFor({ key: "k", kind: "broken-link", severity: "medium", title: "Broken link", detail: "d", nodeId: "root", shot: null, href: "/shiping", linkText: "Shipping info", rawPath: "/" }, [], "root");
+  assert.match(spec, /getByRole\("link", \{ name: "Shipping info" \}\)/);
+  assert.match(spec, /getAttribute\("href"\)/);
 });
