@@ -28,10 +28,10 @@ These are real runs against [`examples/shop`](examples/shop) on Archil `aws-us-e
 |---|---|---|
 | Planted bugs found | **6 / 6**, 0 false positives | 6 / 6 |
 | Disk branches explored | 19 (depth 2) | 19 |
-| Branch phase wall time | **18.9 s / 19.0 s** (two runs) | 81.8 s |
-| Total wall time | 57.5 s / 61.1 s | 123.1 s |
+| Branch phase wall time | **18.9–19.6 s** (three runs) | 81.8 s |
+| Total wall time | 57.5–61.1 s | 123.1 s |
 
-- The branch phase is **4.3× faster** in parallel than truly sequential (81.8 s vs 19 s).
+- The branch phase is **4.3× faster** in parallel than truly sequential (81.8 s vs about 19 s).
 - Fixed costs per run: about 30 s to put Chromium and its libs on a fresh disk, then about 4 s to crawl 5 pages.
 - One branch takes about 3.2 s (median) for a fresh microVM, app start, Chromium, all detectors and a checkpoint. `createBranch` + `getDisk` adds a median of 1.2 s, measured from the CLI host.
 - The 6 generated Playwright tests all **fail against the buggy shop**, for the right reason. They are real repros.
