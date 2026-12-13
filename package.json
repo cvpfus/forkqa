@@ -1,0 +1,7 @@
+{
+  "name": "forkqa",
+  "version": "0.1.0",
+  "description": "Fork-powered UI QA: explore every risky click of your web app in parallel copy-on-write Archil branches.",
+  "type": "module",
+  "license": "MIT"
+}
