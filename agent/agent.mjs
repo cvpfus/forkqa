@@ -8,6 +8,7 @@ import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { targetsFor, resolveOne, TargetError } from "./locator.mjs";
 
 const ROOT = "/mnt/archil";
 const PW = ROOT + "/pw/node_modules";
@@ -185,22 +186,27 @@ async function listForms(page) {
     const actionAttr = f.getAttribute("action");
     const btn = f.querySelector("button:not([type=button]), input[type=submit]");
     return {
-      index, actionAttr,
+      index, actionAttr, submitProbe: btn ? btn.setAttribute("data-fq-probe", "form-" + index) : null,
       action: new URL(actionAttr || location.href, location.href).pathname,
       method: (f.getAttribute("method") || "GET").toUpperCase(),
       label: ((btn && (btn.textContent || btn.value)) || "Submit").trim(),
       fields: [...f.querySelectorAll("input, textarea, select")].filter((e) => e.name && !["submit", "button", "image", "reset"].includes(e.type)).map((e) => ({ name: e.name, tag: e.tagName.toLowerCase(), type: (e.type || "").toLowerCase(), value: e.value })),
     };
   }));
+  const targets = await targetsFor(page, "form-");
   const pagePath = new URL(page.url()).pathname + new URL(page.url()).search;
   return forms.map((f) => {
+    let submitSel = "";
     const unique = f.actionAttr !== null && forms.filter((g) => g.actionAttr === f.actionAttr).length === 1;
     let formSel = unique ? `form[action="${f.actionAttr}"]` : `form >> nth=${f.index}`;
     // Ids in the action (e.g. /cart/delete/7) change between runs; match on the stable prefix/suffix instead.
     const idm = unique && f.actionAttr.match(/^(.*?\/)\d+(\/.*)?$/);
     if (idm) formSel = `form[action^="${idm[1]}"]${idm[2] ? `[action$="${idm[2]}"]` : ""}`;
+    const submitLoc = targets["form-" + f.index]?.locator;
+    if (submitLoc) submitSel = submitLoc;
+    if (!submitLoc) submitSel = formSel + " >> button:not([type=button]), input[type=submit] >> nth=0";
     const risky = f.method !== "GET" || /delete|remove|destroy|clear|checkout|buy|pay|order|cancel|reset/i.test(f.label);
-    return { ...f, pagePath, formSel, submitSel: `${formSel} >> button:not([type=button]), input[type=submit] >> nth=0`, risky, signature: sigOf(f) };
+    return { ...f, pagePath, formSel, submitSel, submitLoc: submitLoc ?? null, risky, signature: sigOf(f) };
   });
 }
 
@@ -226,22 +232,40 @@ async function listJsActions(page) {
       if (el.hasAttribute("aria-expanded") || el.hasAttribute("aria-haspopup") || el.getAttribute("role") === "tab") continue; // pure UI toggles
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
-      const label = clean(el.getAttribute("aria-label") || el.textContent || el.value || el.title) || (tag + (el.id ? "#" + el.id : ""));
-      const q = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      const selector = el.id ? "#" + CSS.escape(el.id)
-        : el.getAttribute("aria-label") ? tag + '[aria-label="' + q(el.getAttribute("aria-label")) + '"]'
-        : tag + ':text-is("' + q(label) + '")';
-      out.push({ label, selector, tag });
+      const probe = "js-" + out.length;
+      el.setAttribute("data-fq-probe", probe);
+      const text = clean(el.getAttribute("aria-label") || el.textContent || el.value || el.title);
+      out.push({ text, probe, tag });
     }
     return out;
   });
-  return found.filter((f) => !UI_ONLY_LABEL.test(f.label) || RISKY_LABEL.test(f.label)).map((f) => ({
-    index: -1, actionAttr: null, action: pagePath, method: "CLICK", label: f.label, fields: [], pagePath,
-    formSel: "", submitSel: f.selector, risky: true, js: true, labelRisky: RISKY_LABEL.test(f.label),
-    signature: `CLICK "${f.label}" @${pagePath.split("?")[0].replace(/\/\d+(?=\/|$)/g, "/:id")}`,
-  }));
+  const targets = await targetsFor(page, "js-");
+  const kept = [];
+  for (const f of found) {
+    const t = targets[f.probe];
+    if (!t || !t.locator) continue;
+    // An icon-only button has no accessible name. It is still explored through its scoped fallback,
+    // and it is reported as an accessibility problem.
+    const where = t.described.scopes.find((x) => x.text)?.text;
+    const label = f.text || `${f.tag} with no accessible name${where ? ` in "${where}"` : ""}`;
+    if (UI_ONLY_LABEL.test(label) && !RISKY_LABEL.test(label)) continue;
+    kept.push({
+      index: -1, actionAttr: null, action: pagePath, method: "CLICK", label, fields: [], pagePath,
+      formSel: "", submitSel: t.locator, locator: t.locator, locatedBy: t.by, unnamed: !f.text, risky: true, js: true, labelRisky: RISKY_LABEL.test(label),
+      // Identical buttons (one per row) are different actions, so the locator is part of the signature.
+      signature: `CLICK "${label}" ${t.locator} @${pagePath.split("?")[0].replace(/\/\d+(?=\/|$)/g, "/:id")}`,
+    });
+  }
+  return kept;
 }
 
+// Icon-only buttons without an accessible name: still explored, but reported as an accessibility warning.
+async function reportUnnamed(page, actions) {
+  const bad = actions.filter((a) => a.unnamed);
+  if (findings.some((f) => f.rule === "button-name" && f.url === norm(page.url()))) return; // axe-core already reported it
+  if (!bad.length) return;
+  await report({ kind: "a11y", severity: "medium", title: "Accessibility: " + bad.length + " button" + (bad.length > 1 ? "s" : "") + " without an accessible name", detail: "These click targets have no text, aria-label or title, so a screen reader announces only 'button': " + bad.map((a) => a.locator).join("; ") + ". ForkQA still explores them through a scoped fallback locator.", rule: "button-name", key: "a11y|button-name|" + norm(page.url()), locators: bad.map((a) => a.locator) }, page);
+}
 function valueFor(field, variant) {
   if (variant === "empty") return "";
   const t = field.type;
@@ -252,11 +276,21 @@ function valueFor(field, variant) {
 }
 // ---------- verify (auto-fix) ----------
 const stripAnsi = (s) => String(s ?? "").replace(/\u001b\[[0-9;]*m/g, "");
+// A click step names its target with a locator expression ("page.getByRole(...)"). It must match exactly
+// one element; otherwise the step fails loudly instead of clicking .first() of several.
+async function clickTarget(page, selector) {
+  if (/^page\./.test(selector)) return resolveOne(page, selector, 5000);
+  const loc = page.locator(selector);
+  await loc.first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
+  const n = await loc.count();
+  if (n !== 1) throw new TargetError(n, selector);
+  return loc;
+}
 async function replay(page, steps) {
   for (const s of steps) {
     if (s.op === "goto") await page.goto(BASE + s.path, { waitUntil: "load" });
     else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
-    else if (s.op === "click") { await page.locator(s.selector).first().click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(s.method === "CLICK" ? 600 : 150); await page.waitForLoadState("load").catch(() => {}); }
+    else if (s.op === "click") { await (await clickTarget(page, s.selector)).click({ timeout: 5000 }); await page.waitForLoadState("load").catch(() => {}); await sleep(s.method === "CLICK" ? 600 : 150); await page.waitForLoadState("load").catch(() => {}); }
   }
 }
 function parsePlaywrightJson(j) {
@@ -271,14 +305,33 @@ function parsePlaywrightJson(j) {
   for (const s of j.suites || []) walk(s, s.file);
   return out;
 }
-function runSpecs(label) {
-  const out = `/tmp/pw-${label}.json`;
-  let stderr = "";
-  try {
-    execSync(`cd ${ROOT}/pw && npx playwright test -c specs/playwright.config.ts --reporter=json`, { env: { ...process.env, BASE_URL: BASE, PLAYWRIGHT_JSON_OUTPUT_NAME: out, CI: "1" }, stdio: "pipe", timeout: 150000 });
-  } catch (e) { stderr = String(e.stderr || ""); }
-  try { return parsePlaywrightJson(JSON.parse(fs.readFileSync(out, "utf8"))); }
-  catch { return { _runner: { ok: false, status: "error", error: stripAnsi(stderr).slice(-700) } }; }
+// Each repro spec runs on the same database state: the snapshot taken before the specs start is restored
+// (app stopped, files copied back, app restarted) before every spec. Specs click exact locators now, so a
+// row left behind by an earlier spec would make a locator ambiguous instead of being hidden by .first().
+async function runSpecs(label) {
+  const dir = `${ROOT}/pw/specs`;
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".spec.ts")).sort();
+  const snap = `/tmp/forkqa-specbak-${label}`;
+  fs.rmSync(snap, { recursive: true, force: true }); fs.mkdirSync(snap, { recursive: true });
+  const dbs = findDbs(APP);
+  dbs.forEach((f, i) => fs.copyFileSync(f, `${snap}/${i}`));
+  const all = {};
+  for (const [k, file] of files.entries()) {
+    if (k > 0) {
+      await stopApp();
+      dbs.forEach((f, i) => { fs.copyFileSync(`${snap}/${i}`, f); for (const x of ["-journal", "-wal", "-shm"]) fs.rmSync(f + x, { force: true }); });
+      startApp();
+      await waitForApp();
+    }
+    const out = `/tmp/pw-${label}-${k}.json`;
+    let stderr = "";
+    try {
+      execSync(`cd ${ROOT}/pw && npx playwright test -c specs/playwright.config.ts ${file} --reporter=json`, { env: { ...process.env, BASE_URL: BASE, PLAYWRIGHT_JSON_OUTPUT_NAME: out, CI: "1" }, stdio: "pipe", timeout: 60000 });
+    } catch (e) { stderr = String(e.stderr || ""); }
+    try { Object.assign(all, parsePlaywrightJson(JSON.parse(fs.readFileSync(out, "utf8")))); }
+    catch { all[file] = { ok: false, status: "error", error: stripAnsi(stderr).slice(-700) }; }
+  }
+  return all;
 }
 async function phase(label) {
   const c = await browser.newContext({ viewport: job.mobile ? MOBILE : DESKTOP });
@@ -296,7 +349,7 @@ async function phase(label) {
   const keys = findings.slice(from).map((f) => f.key);
   findings.length = from;
   await c.close();
-  const specs = runSpecs(label);
+  const specs = await runSpecs(label);
   return { shot: shotPath, keys, specs, replayError, url: p.url() };
 }
 async function runVerify() {
@@ -346,7 +399,9 @@ try {
         if (f.risky) { if (!actions.has(f.signature)) actions.set(f.signature, f); }
         else { const q = new URLSearchParams(); for (const fl of f.fields) q.set(fl.name, fl.type === "hidden" ? fl.value : valueFor(fl, "valid")); queue.push(BASE + f.action + "?" + q); }
       }
-      for (const j of await listJsActions(page)) if (!actions.has(j.signature)) actions.set(j.signature, j);
+      const js = await listJsActions(page);
+      await reportUnnamed(page, js);
+      for (const j of js) if (!actions.has(j.signature)) actions.set(j.signature, j);
     }
     result.pages = pages;
     result.actions = [...actions.values()];
@@ -359,7 +414,7 @@ try {
       else if (s.op === "fill") await page.locator(s.selector).first().fill(s.value, { timeout: 5000 });
       else if (s.op === "click") {
         inActionLabel = s.label;
-        const target = page.locator(s.selector).first();
+        const target = await clickTarget(page, s.selector);
         await target.evaluate((el) => { el.style.outline = "4px solid #ef4444"; el.style.outlineOffset = "3px"; }).catch(() => {});
         preClickShot = await shot(page, "before-click");
         await target.evaluate((el) => { el.style.outline = ""; }).catch(() => {});
@@ -380,13 +435,15 @@ try {
       result.mutation = { network: net, dom: domBefore !== domAfter, any: net.length > 0 || domBefore !== domAfter };
     }
     // A page rendered straight from a POST (no redirect) can't be reopened with GET, so don't plan children from it.
-    result.actions = lastDoc.method === "GET" ? [...(await listForms(page)).filter((f) => f.risky), ...(await listJsActions(page))] : [];
+    if (lastDoc.method === "GET") { const js = await listJsActions(page); await reportUnnamed(page, js); result.actions = [...(await listForms(page)).filter((f) => f.risky), ...js]; } else result.actions = [];
     inActionLabel = null;
   }
   await ctx.storageState({ path: STATE }).catch(() => {});
   lap("analyzed");
 } catch (e) {
   result.error = String(e?.stack || e).slice(0, 1500);
+  if (e instanceof TargetError) result.targetError = { count: e.count, locator: e.code };
+  if (e instanceof TargetError) findings.push({ nodeId: job.nodeId, kind: "target", severity: "medium", title: "Target " + (e.count === 0 ? "not found" : "ambiguous") + ": " + (job.steps?.filter((x) => x.op === "click").at(-1)?.label ?? "click"), detail: "The recorded locator matched " + e.count + " element" + (e.count === 1 ? "" : "s") + " when this branch replayed the action, so ForkQA did not click anything rather than risk clicking the wrong element: " + e.code, key: "target|" + e.code, locator: e.code, shot: null });
 }
 try { await browser?.close(); } catch {}
 await stopApp();

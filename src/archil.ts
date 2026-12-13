@@ -46,6 +46,7 @@ export async function uploadApp(disk: Disk, appDir: string): Promise<number> {
   for (let i = 0; i < files.length; i += 8)
     await Promise.all(files.slice(i, i + 8).map((f) => disk.putObject("app/" + f.split(path.sep).join("/"), fs.readFileSync(path.join(appDir, f)))));
   await disk.putObject("forkqa/agent.mjs", fs.readFileSync(path.join(AGENT_DIR, "agent.mjs")));
+  await disk.putObject("forkqa/locator.mjs", fs.readFileSync(path.join(AGENT_DIR, "locator.mjs")));
   return files.length;
 }
 
